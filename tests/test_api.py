@@ -127,7 +127,8 @@ def run():
     e1, e2 = (TODAY + pd.Timedelta(days=7)).strftime("%Y-%m-%d"), (TODAY + pd.Timedelta(days=30)).strftime("%Y-%m-%d")
     good = pd.DataFrame([raw_row()]).drop(columns=["type", "expiry"])
     for label, chains, want in (("missing first expiry", {e1: SimpleNamespace(calls=None, puts=None), e2: SimpleNamespace(calls=good, puts=good)}, 200),
-                                ("all missing", {e1: SimpleNamespace(calls=None, puts=None), e2: None}, 400)):
+                                ("all missing", {e1: SimpleNamespace(calls=None, puts=None), e2: None}, 400),
+                                ("calls only", {e1: SimpleNamespace(calls=good, puts=None), e2: SimpleNamespace(calls=good, puts=pd.DataFrame())}, 200)):
         class T:
             fast_info = {"last_price": 100.0}
             options = [e1, e2]
@@ -140,8 +141,18 @@ def run():
                 patch.object(sc, "market_today", return_value=TODAY):
             st, b = get(ticker="PART")
         check(st == want, f"{label}: HTTP {st} {str(b.get('detail'))[:100]}")
-        if st == 200:
+        if st == 200 and label == "calls only":
+            sm = b["summary"]
+            check(sm["expiries_scanned"] == sm["expiries_in_window"] == 2 and
+                  sm["expiries_one_sided"] == [{"expiry": e1, "missing": "put", "reason": "not returned"},
+                                               {"expiry": e2, "missing": "put", "reason": "not returned"}] and
+                  sm["expiries_quote_spot"] == [e1, e2], f"{label} coverage {sm}")
+            check(all(r["edge_note"] in ("stock price not confirmed by option quotes", "in the money", "smile lacks support at this strike")
+                      for r in b["rows"]), f"{label}: a fallback row got a verdict")
+            check(all(e["spot_source"] == "quote" for e in b["expiries"]), f"{label}: calls alone cannot imply a spot {b['expiries']}")
+        elif st == 200:
             check(b["summary"]["expiries_scanned"] == 1 and b["summary"]["expiries_missing"] == [e1], f"{label} coverage {b['summary']}")
+            check(b["summary"]["expiries_one_sided"] == [], f"{label} one-sided {b['summary']}")
 
 
 if __name__ == "__main__":

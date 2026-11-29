@@ -376,6 +376,17 @@ def fair_row(k, kind, dte=30, spot=100.0, iv=0.25, factor=1.0, oi=50):
     return raw_row(k, kind, dte, p * 0.995, p * 1.005, p, iv, oi=oi)
 
 
+def paired(rows):
+    """Add a fair opposite-side quote at each row's strike and expiry, so put-call parity can
+    confirm the spot (Rich/Cheap needs it). The added options are in the money, so they never
+    shape the smile or get a verdict."""
+    out = list(rows)
+    for r in rows:
+        dte = (pd.Timestamp(r["expiry"]) - TODAY).days
+        out.append(fair_row(r["strike"], "put" if r["type"] == "call" else "call", dte=dte))
+    return out
+
+
 def test_quote_rule():
     """DATA-CROSSED-QUOTE: crossed quotes never count as live: no spread, no Tight Spreads hit,
     no IV from them, no effect on the parity spot. Locked quotes (bid == ask) are live."""
@@ -401,6 +412,80 @@ def test_quote_rule():
     check((lone["spot_used"] == 100.0).all(), "crossed-only pairs must fall back to the quoted spot")
 
 
+def test_parity_support():
+    """CODEX-PARITY-LONE-PAIR: one wide call/put pair must not reset an expiry's spot."""
+    # Codex's case: spot and strike 100, short expiry, $1/$11 call and $1/$1.20 put (mid implies ~$105)
+    lone = sc.prepare_chain(pd.DataFrame([raw_row(k=100, dte=7, bid=1, ask=11, last=6),
+                                          raw_row(k=100, kind="put", dte=7, bid=1, ask=1.2, last=1.1)]), 100.0, TODAY)
+    check((lone["spot_used"] == 100.0).all() and (lone["spot_source"] == "quote").all(),
+          f"lone wide pair moved the spot to {lone['spot_used'].iloc[0]:.2f}")
+    # the same wide pair next to a fair chain must not move the fair estimate
+    fair = [fair_row(k, kind, dte=7) for k in (96, 98, 100, 102, 104) for kind in ("call", "put")]
+    base = sc.prepare_chain(pd.DataFrame(fair), 100.0, TODAY)
+    check((base["spot_source"] == "parity").all() and abs(base["spot_used"].iloc[0] - 100) < 0.05,
+          f"fair chain spot {base['spot_used'].iloc[0]:.3f} ({base['spot_source'].iloc[0]})")
+    bad = [raw_row(k=101, dte=7, bid=1, ask=11, last=6), raw_row(k=101, kind="put", dte=7, bid=1, ask=1.2, last=1.1)]
+    mixed = sc.prepare_chain(pd.DataFrame(fair + bad), 100.0, TODAY)
+    check(abs(mixed["spot_used"].iloc[0] - base["spot_used"].iloc[0]) < 1e-9,
+          f"wide pair moved the fair estimate to {mixed['spot_used'].iloc[0]:.3f}")
+    # several pairs that are each under the width cap but only loosely pin the price: keep the quote
+    loose = []
+    for k in (99, 100, 101):
+        c = float(sc.bs_model(103.0, k, 7 / 365, sc.RISK_FREE_RATE, sc.DIVIDEND_YIELD, .25, True)[0])
+        pp = float(sc.bs_model(103.0, k, 7 / 365, sc.RISK_FREE_RATE, sc.DIVIDEND_YIELD, .25, False)[0])
+        loose += [raw_row(k=k, dte=7, bid=c - .9, ask=c + .9, last=c), raw_row(k=k, kind="put", dte=7, bid=pp - .05, ask=pp + .05, last=pp)]
+    ch = sc.prepare_chain(pd.DataFrame(loose), 100.0, TODAY)
+    check((ch["spot_source"] == "quote").all(), f"loosely pinned pairs moved the spot to {ch['spot_used'].iloc[0]:.2f}")
+    # one very tight pair does pin the price (0-DTE often has only the at-the-money strike two-sided)
+    c = float(sc.bs_model(101.0, 100, 0.5 / 365, sc.RISK_FREE_RATE, sc.DIVIDEND_YIELD, .2, True)[0])
+    pp = float(sc.bs_model(101.0, 100, 0.5 / 365, sc.RISK_FREE_RATE, sc.DIVIDEND_YIELD, .2, False)[0])
+    one = sc.prepare_chain(pd.DataFrame([raw_row(k=100, dte=0, bid=c - .01, ask=c + .01, last=c),
+                                         raw_row(k=100, kind="put", dte=0, bid=pp - .01, ask=pp + .01, last=pp)]), 100.0, TODAY)
+    check((one["spot_source"] == "parity").all() and abs(one["spot_used"].iloc[0] - 101) < 0.03,
+          f"tight single pair: {one['spot_used'].iloc[0]:.3f} ({one['spot_source'].iloc[0]})")
+
+
+def test_parity_disjoint_and_fallback():
+    """CODEX-PARITY-DISJOINT: quote ranges with no common price, or a minority of agreeing pairs,
+    must not set the spot. CODEX-STALE-FALLBACK: when the quotes do not confirm a spot, no
+    Rich/Cheap verdict is given (a stale stock quote would otherwise flag a clean chain)."""
+    def pair(k, lo, hi, dte=7):
+        # put locked at $1.00; call bid/ask chosen so the implied spot range is [lo, hi]
+        kd = k * math.exp(-sc.RISK_FREE_RATE * dte / 365)
+        return [raw_row(k=k, dte=dte, bid=lo - kd + 1, ask=hi - kd + 1, last=(lo + hi) / 2 - kd + 1),
+                raw_row(k=k, kind="put", dte=dte, bid=1.0, ask=1.0, last=1.0)]
+    # Codex's case: $103.20-104.95 and $105.05-106.80 (median $105, no common price)
+    ch = sc.prepare_chain(pd.DataFrame(pair(100, 103.20, 104.95) + pair(101, 105.05, 106.80)), 100.0, TODAY)
+    check((ch["spot_source"] == "quote").all(), f"disjoint ranges set the spot to {ch['spot_used'].iloc[0]:.2f}")
+    # a minority (1 of 3) contains the median
+    ch = sc.prepare_chain(pd.DataFrame(pair(100, 101.0, 101.5) + pair(101, 101.6, 102.1) + pair(99, 101.4, 101.7)), 100.0, TODAY)
+    check((ch["spot_source"] == "quote").all(), f"minority support set the spot to {ch['spot_used'].iloc[0]:.2f}")
+    # three agreeing ranges that pin the price only to $1.10 on a $100 stock (limit $1.00)
+    ch = sc.prepare_chain(pd.DataFrame(pair(100, 101.0, 102.2) + pair(101, 100.9, 102.1) + pair(99, 100.95, 102.15)), 100.0, TODAY)
+    check((ch["spot_source"] == "quote").all(), f"loosely pinned ranges set the spot to {ch['spot_used'].iloc[0]:.2f}")
+    # agreeing ranges: the spot lies inside every one of them
+    ch = sc.prepare_chain(pd.DataFrame(pair(100, 101.0, 101.6) + pair(101, 101.2, 101.8) + pair(99, 101.1, 101.7)), 100.0, TODAY)
+    sp = ch["spot_used"].iloc[0]
+    check((ch["spot_source"] == "parity").all() and 101.2 <= sp <= 101.6, f"agreeing ranges: spot {sp:.3f} ({ch['spot_source'].iloc[0]})")
+
+    # stale fallback: a clean, smoothly skewed $500 chain whose in-the-money legs are too wide for
+    # parity, priced with a stale $506.50 stock quote, must give no Rich/Cheap verdicts
+    rows = []
+    for k in range(440, 565, 5):
+        iv = 0.25 + 0.4 * max(0.0, (500 - k) / 500)
+        for kind in ("call", "put"):
+            pr = float(sc.bs_model(500.0, k, 30 / 365, sc.RISK_FREE_RATE, sc.DIVIDEND_YIELD, iv, kind == "call")[0])
+            itm = (kind == "call") == (k < 500)
+            half = pr * (0.4 if itm else 0.005)
+            rows.append(raw_row(k=k, kind=kind, dte=30, bid=pr - half, ask=pr + half, last=pr, iv=iv, vol=500, oi=100))
+    ch = sc.prepare_chain(pd.DataFrame(rows), 506.5, TODAY)
+    check((ch["spot_source"] == "quote").all(), "wide in-the-money legs should not confirm a spot")
+    out = sc.run_scans(ch, sc.ScanConfig(), "Mispricing")
+    check(out.empty, f"stale fallback produced {len(out)} Rich/Cheap signals: {list(zip(out['strike'], out['signal']))[:4]}")
+    notes = set(ch.loc[ch["otm"] & (ch["iv_source"] == "mid") & (ch["ref_method"] == "smile") & ch["ref_supported"], "edge_note"])
+    check(notes == {"stock price not confirmed by option quotes"}, f"fallback edge notes {notes}")
+
+
 def test_impossible_mid():
     """DATA-IMPOSSIBLE-MID: a live quote no volatility can produce is 'rejected' and never Rich/Cheap,
     while ordinary Rich and Cheap contracts in the same chain are still found."""
@@ -417,7 +502,7 @@ def test_impossible_mid():
         out = sc.run_scans(ch, sc.ScanConfig(min_price=0), "Mispricing")
         check(k_bad not in set(out["strike"]), f"impossible mid at {k_bad} produced a signal")
     for factor, sign in ((1.3, "Rich"), (0.7, "Cheap")):  # controls: real mispricing still found
-        rows = [fair_row(k, "call", factor=factor if k == 104 else 1) for k in strikes]
+        rows = paired([fair_row(k, "call", factor=factor if k == 104 else 1) for k in strikes])
         out = sc.run_scans(sc.prepare_chain(pd.DataFrame(rows), 100.0, TODAY), sc.ScanConfig(), "Mispricing")
         check(list(out["strike"]) == [104] and out["signal"].iloc[0].startswith(sign),
               f"control {sign}: got {list(zip(out['strike'], out['signal']))}")
@@ -428,16 +513,17 @@ def test_smile_contamination():
     neighbour look Cheap. With thin support the verdict is withheld; with dense support the
     overpriced contract itself is flagged Rich, near its true -23% edge."""
     strikes = (95, 97, 99, 101, 103, 105)
-    thin = lambda bump: sc.prepare_chain(pd.DataFrame(
-        [fair_row(k, "put" if k < 100 else "call", factor=bump if k == 105 else 1) for k in strikes]), 100.0, TODAY)
+    thin = lambda bump: sc.prepare_chain(pd.DataFrame(paired(
+        [fair_row(k, "put" if k < 100 else "call", factor=bump if k == 105 else 1) for k in strikes])), 100.0, TODAY)
     check(sc.run_scans(thin(1.0), sc.ScanConfig(), "Mispricing").empty, "clean thin chain produced signals")
     ch = thin(1.3)
     out = sc.run_scans(ch, sc.ScanConfig(), "Mispricing")
     check(out.empty, f"thin chain: overpriced 105 call produced {list(zip(out['strike'], out['signal']))}")
     check(ch.loc[ch["strike"] == 103, "edge_pct"].isna().all() or abs(ch.loc[ch["strike"] == 103, "edge_pct"].iloc[0]) < 1,
           "fair 103 call must not be judged against a curve bent by the 105 call")
-    dense = sc.prepare_chain(pd.DataFrame(
-        [fair_row(k, "put" if k < 100 else "call", factor=1.3 if k == 105 else 1) for k in range(85, 117)]), 100.0, TODAY)
+    dense = sc.prepare_chain(pd.DataFrame(paired(
+        [fair_row(k, "put" if k < 100 else "call", factor=1.3 if k == 105 else 1) for k in range(85, 117)])), 100.0, TODAY)
+    check((dense["spot_source"] == "parity").all(), "dense chain spot must be confirmed by parity")
     out = sc.run_scans(dense, sc.ScanConfig(), "Mispricing")
     check(list(out["strike"]) == [105] and out["signal"].iloc[0].startswith("Rich"),
           f"dense chain: expected only 105 Rich, got {list(zip(out['strike'], out['signal']))}")
@@ -476,6 +562,31 @@ def test_fetch_partial():
         check(False, "all-missing window must raise a no-data error")
     except ValueError as exc:
         check("no option data" in str(exc), f"all-missing message: {exc}")
+    # CODEX-ONE-SIDED: calls but no puts for every expiry, whole window scanned. The scan must
+    # not look complete: the missing side is listed and the summary text says so.
+    _, ch, s = run({e1: SimpleNamespace(calls=good("call"), puts=None), e2: SimpleNamespace(calls=good("call"), puts=pd.DataFrame())})
+    check(s["expiries_scanned"] == s["expiries_in_window"] == 2 and not s["expiries_missing"], f"one-sided counts {s}")
+    note = sc.format_summary("PART", s)
+    check(s["expiries_one_sided"] == [{"expiry": e1, "missing": "put", "reason": "not returned"},
+                                      {"expiry": e2, "missing": "put", "reason": "not returned"}], f"one-sided list {s.get('expiries_one_sided')}")
+    check(s["expiries_quote_spot"] == [e1, e2] and "Rich/Cheap withheld" in note, f"calls alone cannot confirm a spot: {s}")
+    note = sc.format_summary("PART", s)
+    check(f"puts missing for {e1}, {e2}" in note, f"summary text hides the missing puts: {note}")
+    _, ch, s = run({e1: SimpleNamespace(calls=good("call"), puts=good("put")), e2: SimpleNamespace(calls=None, puts=good("put"))})
+    check(s["expiries_one_sided"] == [{"expiry": e2, "missing": "call", "reason": "not returned"}] and "calls missing" in sc.format_summary("PART", s), f"calls missing {s}")
+    # CODEX-COVERAGE-AFTER-PREP: Yahoo sends a put frame, but every row is a placeholder (no bid or
+    # ask, junk IV), so preparation drops all of them: puts are missing, not "no signals".
+    junk = good("put").assign(bid=0.0, ask=0.0, lastPrice=0.0, impliedVolatility=0.00001)
+    _, ch, s = run({e1: SimpleNamespace(calls=good("call"), puts=good("put")), e2: SimpleNamespace(calls=good("call"), puts=junk)})
+    left = ch[(ch["expiry"] == pd.Timestamp(e2)) & (ch["type"] == "put")]
+    check(((left["quote"] != "live") & ~(left["mid"] > 0)).all(), "junk puts must have no quote and no price")
+    check(s["expiries_one_sided"] == [{"expiry": e2, "missing": "put", "reason": "no usable quotes"}], f"dropped puts not reported: {s['expiries_one_sided']}")
+    # an expiry Yahoo sent whose every row is unusable counts as missing, not scanned
+    _, ch, s = run({e1: SimpleNamespace(calls=good("call"), puts=good("put")),
+                    e2: SimpleNamespace(calls=junk.assign(), puts=junk)})
+    check(s["expiries_scanned"] == 1 and s["expiries_missing"] == [e2], f"all-unusable expiry counted as scanned: {s}")
+    _, ch, s = run({e1: SimpleNamespace(calls=good("call"), puts=good("put")), e2: SimpleNamespace(calls=good("call"), puts=good("put"))})
+    check(s["expiries_one_sided"] == [] and sc.coverage_note(s) == "", f"complete chain flagged: {sc.coverage_note(s)}")
 
 
 def test_inputs_and_caps():
@@ -518,6 +629,8 @@ def test_inputs_and_caps():
 if __name__ == "__main__":
     test_pricing()
     test_quote_rule()
+    test_parity_support()
+    test_parity_disjoint_and_fallback()
     test_impossible_mid()
     test_smile_contamination()
     test_fetch_partial()

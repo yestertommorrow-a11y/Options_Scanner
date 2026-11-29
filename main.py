@@ -27,7 +27,7 @@ CACHE_TTL = 120  # seconds; warm instances reuse a fetched chain for re-filterin
 _cache: dict = {}
 
 COLUMNS = ["type", "expiry", "dte", "strike", "bid", "ask", "last", "mid", "volume", "oi",
-           "vol_oi", "iv", "iv_yahoo", "iv_source", "quote", "otm", "spot_used", "moneyness", "ref_method", "ref_supported", "edge_note", "delta", "gamma", "theta", "vega", "ref_iv", "theo", "edge_pct",
+           "vol_oi", "iv", "iv_yahoo", "iv_source", "quote", "otm", "spot_used", "spot_source", "moneyness", "ref_method", "ref_supported", "edge_note", "delta", "gamma", "theta", "vega", "ref_iv", "theo", "edge_pct",
            "spread_pct", "bucket", "signal"]
 
 
@@ -70,6 +70,7 @@ def _chart_chain(chain) -> tuple[list, list]:
         atm_k = g.loc[(g["strike"] - spot).abs().idxmin(), "strike"]
         atm_iv = float(g.loc[g["strike"] == atm_k, "iv"].mean())
         expiries.append({"expiry": e, "dte": int(dte), "spot": round(spot, 4),
+                         "spot_source": str(g["spot_source"].iloc[0]),
                          "atm_iv": round(atm_iv, 6) if math.isfinite(atm_iv) else None})
     return rows, sorted(expiries, key=lambda x: x["dte"])
 

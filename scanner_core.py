@@ -219,13 +219,15 @@ def fetch_chain(ticker: str, min_dte: int, max_dte: int, max_expiries: int = 12)
 
     # Yahoo sometimes returns nothing (or None) for one expiry or one side of it. Keep what
     # did arrive and report the real coverage instead of failing the whole scan.
-    frames, got, missing = [], [], []
+    # Coverage is counted after preparation (below): a side Yahoo returned whose rows were all
+    # unusable is as missing as a side Yahoo never sent.
+    frames, returned = [], {}
     for exp in expiries:
         try:
             oc = t.option_chain(exp)
         except Exception:
             oc = None
-        legs = 0
+        sides = []
         for kind in ("call", "put"):
             frame = getattr(oc, kind + "s", None) if oc is not None else None
             if isinstance(frame, pd.DataFrame) and not frame.empty:
@@ -233,46 +235,116 @@ def fetch_chain(ticker: str, min_dte: int, max_dte: int, max_expiries: int = 12)
                 f["type"] = kind
                 f["expiry"] = exp
                 frames.append(f)
-                legs += 1
-        (got if legs else missing).append(exp)
+                sides.append(kind)
+        returned[exp] = sides
     if not frames:
         raise ValueError(f"Yahoo returned no option data for '{ticker}' between {min_dte} and {max_dte} DTE.")
     raw = pd.concat(frames, ignore_index=True)
 
     chain = prepare_chain(raw, spot, today)
     summary = summarize(chain, spot, hist["Close"])
-    summary["expiries_scanned"], summary["expiries_in_window"] = len(got), len(in_window)
-    summary["expiries_missing"] = missing
+    summary.update(coverage(chain, returned, len(in_window)))
     return spot, chain, summary
+
+
+def coverage(chain: pd.DataFrame, returned: dict, in_window: int) -> dict:
+    """What was actually scanned, from the prepared chain (not from what Yahoo sent).
+
+    returned maps each requested expiry to the sides Yahoo sent. An expiry counts as scanned
+    only if usable contracts survived preparation; a side with no usable contracts is listed in
+    expiries_one_sided with the reason ("not returned" or "no usable quotes": no live quote and no
+    traded price), so an absent side
+    is never read as "no signals". expiries_quote_spot lists expiries priced from Yahoo's stock
+    quote because the option quotes did not confirm a price (Rich/Cheap withheld there).
+    """
+    have: dict = {}
+    quote_spot = []
+    if not chain.empty:
+        exp = chain["expiry"].dt.strftime("%Y-%m-%d")
+        # A side is usable if some contract on it has a live quote or a traded price; rows that
+        # survive only by borrowing the other side's IV (no quote, no last) do not count.
+        usable = (chain["quote"] == "live") | (chain["mid"] > 0)
+        for e, g in chain.groupby(exp):
+            have[e] = set(g.loc[usable[g.index], "type"])
+            if (g["spot_source"] == "quote").any():
+                quote_spot.append(e)
+    scanned, missing, one_sided = [], [], []
+    for e, sent in returned.items():
+        sides = have.get(e, set())
+        if not sides:
+            missing.append(e)
+            continue
+        scanned.append(e)
+        for kind in ("call", "put"):
+            if kind not in sides:
+                one_sided.append({"expiry": e, "missing": kind,
+                                  "reason": "no usable quotes" if kind in sent else "not returned"})
+    return {"expiries_scanned": len(scanned), "expiries_in_window": in_window,
+            "expiries_missing": missing, "expiries_one_sided": one_sided,
+            "expiries_quote_spot": sorted(quote_spot)}
 
 
 # --------------------------------------------------------------------------
 # 3. Preparation
 # --------------------------------------------------------------------------
-def parity_spot(df: pd.DataFrame, spot: float, r: float, q: float) -> pd.Series:
+PARITY_MAX_WIDTH = 0.02    # a pair whose bid/ask allow a spot range wider than 2% of spot is ignored
+PARITY_MAX_RANGE = 0.01    # the agreeing pairs must pin the spot to within 1% of spot
+
+
+def parity_spot(df: pd.DataFrame, spot: float, r: float, q: float) -> tuple[pd.Series, pd.Series]:
     """Underlying price implied by each expiry's option quotes (put-call parity).
 
-    C - P = S*e^(-qT) - K*e^(-rT)  =>  S = (C - P + K*e^(-rT)) * e^(qT), using the 5 strikes
-    where call and put mids are closest (nearest the money). Yahoo's stock quote can be stale
-    (outside US hours it is the previous close while option quotes are not), and a spot that is
-    off by 1% skews every IV: puts look expensive and calls cheap. Falls back to the quoted
-    spot when an expiry has no two-sided call/put pair or the estimate is more than 10% away.
+    C - P = S*e^(-qT) - K*e^(-rT)  =>  S = (C - P + K*e^(-rT)) * e^(qT). Yahoo's stock quote can
+    be stale (outside US hours it is the previous close while option quotes are not), and a spot
+    that is off by 1% skews every IV: puts look expensive and calls cheap.
+
+    The estimate moves every contract in the expiry, so it must be backed by the quotes, not by
+    one midpoint. Each strike with live call and put quotes allows a range of spots:
+    low = (call bid - put ask + K*e^(-rT))*e^(qT), high = (call ask - put bid + ...)*e^(qT).
+    1. Ignore pairs whose range is wider than 2% of spot; take the 5 nearest the money.
+    2. Median of their mid-based spots; the pairs whose range contains it agree with it.
+    3. Accept only if a majority of the selected pairs agree (a single eligible pair counts as
+       its own majority), the agreeing ranges share a common interval (nonempty) no wider than
+       1% of spot, and the estimate is within 10% of the quote.
+    4. The spot is the median clipped into that common interval, so it is a price every
+       agreeing bid and ask allows.
+    One very tight pair can pass; one wide pair, several wide or disjoint ones, or a minority
+    cannot. Otherwise the quoted spot is kept (and Rich/Cheap is withheld for that expiry).
+    Returns (spot per row, source per row: "parity" or "quote").
     """
     out = pd.Series(float(spot), index=df.index)
+    src = pd.Series("quote", index=df.index, dtype=object)
     live = df[df["quote"] == "live"]  # crossed or missing quotes never move the spot
     for exp, g in live.groupby("expiry"):
         T = max(float(g["dte"].iloc[0]), 0.5) / 365.0
-        c = g[g["type"] == "call"].groupby("strike")["mid"].mean()
-        p = g[g["type"] == "put"].groupby("strike")["mid"].mean()
+        disc, grow = math.exp(-r * T), math.exp(q * T)
+        c = g[g["type"] == "call"].groupby("strike")[["bid", "ask", "mid"]].mean()
+        p = g[g["type"] == "put"].groupby("strike")[["bid", "ask", "mid"]].mean()
         both = c.index.intersection(p.index)
-        if len(both) < 1:
+        if len(both) == 0:
             continue
-        diff = c[both] - p[both]
-        near = diff.abs().nsmallest(5).index
-        est = float(np.median((diff[near] + near.to_numpy() * math.exp(-r * T)) * math.exp(q * T)))
+        c, p = c.loc[both], p.loc[both]
+        k = both.to_numpy(dtype=float) * disc
+        lo = (c["bid"] - p["ask"] + k) * grow
+        hi = (c["ask"] - p["bid"] + k) * grow
+        mid = (c["mid"] - p["mid"] + k) * grow
+        tight = (hi - lo) <= PARITY_MAX_WIDTH * spot
+        if not tight.any():
+            continue
+        near = (c["mid"] - p["mid"])[tight].abs().nsmallest(5).index
+        med = float(np.median(mid[near]))
+        agree = near[(lo[near] <= med) & (hi[near] >= med)]
+        if 2 * len(agree) <= len(near) and not (len(near) == 1 and len(agree) == 1):
+            continue  # no majority of the selected quotes supports the estimate
+        floor, ceil = float(lo[agree].max()), float(hi[agree].min())
+        if not (floor <= ceil and ceil - floor <= PARITY_MAX_RANGE * spot):
+            continue  # agreeing ranges have no common price, or pin it only loosely
+        est = min(max(med, floor), ceil)
         if 0.9 * spot < est < 1.1 * spot:
-            out[df["expiry"] == exp] = est
-    return out
+            rows = df["expiry"] == exp
+            out[rows] = est
+            src[rows] = "parity"
+    return out, src
 
 
 SMILE_MIN_STRIKES = 6
@@ -394,7 +466,7 @@ def prepare_chain(raw: pd.DataFrame, spot: float, today=None,
     #   from their own price is inflated (often 100%+), which would also distort delta.
     T = np.maximum(df["dte"].to_numpy(dtype=float), 0.5) / 365.0
     is_call = (df["type"] == "call").to_numpy()
-    df["spot_used"] = parity_spot(df, spot, r, q)
+    df["spot_used"], df["spot_source"] = parity_spot(df, spot, r, q)
     S = df["spot_used"].to_numpy()
     otm = np.where(is_call, df["strike"] >= S, df["strike"] <= S)
     df["otm"] = otm
@@ -466,15 +538,20 @@ def prepare_chain(raw: pd.DataFrame, spot: float, today=None,
     theo, _, _ = bs_model(S, df["strike"], T, r, q, df["ref_iv"], is_call)
     df["theo"] = theo
     # Rich/Cheap only for out-of-the-money options with a live quote, an IV solved from that
-    # quote, and a supported smile reference. edge_note says why any other row has no edge.
+    # quote, a supported smile reference, and a spot confirmed by the expiry's own option quotes.
+    # With Yahoo's stock quote instead, a stale quote shifts every IV in one direction and the
+    # smile cannot absorb it (calls look cheap, puts rich), so no verdict is given.
+    # edge_note says why any other row has no edge.
+    confirmed = (df["spot_source"] == "parity").to_numpy()
     eligible = (df["otm"] & (df["iv_source"] == "mid") & (df["ref_method"] == "smile")
-                & df["ref_supported"] & (df["mid"] > 0)).to_numpy()
+                & df["ref_supported"] & (df["mid"] > 0)).to_numpy() & confirmed
     with np.errstate(all="ignore"):
         df["edge_pct"] = np.where(eligible, (df["theo"] - df["mid"]) / df["mid"] * 100.0, np.nan)
     src = df["iv_source"].to_numpy()
     df["edge_note"] = np.select(
-        [eligible, src == "crossed", src == "rejected", ~df["otm"].to_numpy(), src == "yahoo"],
-        ["", "crossed quote", "price outside model bounds", "in the money", "no live quote"],
+        [eligible, src == "crossed", src == "rejected", ~df["otm"].to_numpy(), src == "yahoo", ~confirmed],
+        ["", "crossed quote", "price outside model bounds", "in the money", "no live quote",
+         "stock price not confirmed by option quotes"],
         default="smile lacks support at this strike")
 
     ad = df["delta"].abs()
@@ -498,6 +575,7 @@ def summarize(chain: pd.DataFrame, spot: float, closes: pd.Series | None = None)
     if "spot_used" in e:
         spot = float(e["spot_used"].iloc[0])  # option-implied price for this expiry
         out["spot"] = spot
+        out["spot_source"] = str(e["spot_source"].iloc[0]) if "spot_source" in e else "quote"
 
     atm_strike = e.loc[(e["strike"] - spot).abs().idxmin(), "strike"]
     atm_iv = float(e.loc[e["strike"] == atm_strike, "iv"].mean())
@@ -532,7 +610,30 @@ def format_summary(ticker: str, s: dict) -> str:
         parts.append(f"20d RV {s['rv20'] * 100:.1f}%")
     if "iv_rv" in s:
         parts.append(f"IV/RV {s['iv_rv']:.2f}")
+    cov = coverage_note(s)
+    if cov:
+        parts.append(cov)
     return "   |   ".join(parts)
+
+
+def coverage_note(s: dict) -> str:
+    """Plain-text data-coverage warning, or "" when every expiry in the window arrived with both
+    sides. Missing expiries and one-sided expiries are named so absent signals are not misread."""
+    notes = []
+    scanned, window = s.get("expiries_scanned"), s.get("expiries_in_window")
+    if s.get("expiries_missing"):
+        n = len(s["expiries_missing"])
+        notes.append(f"no data for {n} expir{'y' if n == 1 else 'ies'}")
+    for side in ("put", "call"):
+        gone = [o["expiry"] for o in s.get("expiries_one_sided", []) if o["missing"] == side]
+        if gone:
+            notes.append(f"{side}s missing for {', '.join(gone)}")
+    if s.get("expiries_quote_spot"):
+        notes.append(f"stock quote used (Rich/Cheap withheld) for {', '.join(s['expiries_quote_spot'])}")
+    if not notes and not (scanned is not None and window is not None and window > scanned):
+        return ""
+    head = f"Scanned {scanned} of {window} expiries in the DTE window" if scanned is not None and window is not None else "Data gaps"
+    return head + (": " + "; ".join(notes) if notes else "")
 
 
 # --------------------------------------------------------------------------
