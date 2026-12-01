@@ -39,6 +39,13 @@ Adjustable filters: DTE window, minimum volume, minimum open interest, Vol/OI th
 - Warns when the market looks closed (few live quotes), since Yahoo then reports placeholder IVs.
 - Works on phones; charts are dependency-free SVG with a colour-blind-safe palette.
 
+### Analogy mode and trade tickets
+- **Trade tickets** (in table order, 6 at a time; click one for its worked example): if you buy one contract at the mid, the cost, the most you can lose, the move needed to break even, and the model's chance of finishing past break-even (risk-neutral, not a forecast).
+- **Daily melt** bar: the dollar change over the next day with price and IV unchanged, capped at what is left (shown as "by tomorrow" with about a day left), and how much of the price is time value. **Round-trip toll**: the bid-ask spread in dollars.
+- **Signal chips**: unusual activity, Cheap or Rich versus the smile, tight spread, delta group, and **Price unconfirmed** when the expiry's options did not confirm a price and Yahoo's quote was used.
+- **Risk profile** presets (Cautious, Balanced, Bold) set the six filter thresholds; **Advanced settings** shows them. **Market weather** compares ATM implied with 20-day realised volatility.
+- **💡 Analogy mode** (on by default, remembered per browser) adds money analogies built from each contract's own numbers: footprints in the snow (unusual activity), a dollar for N cents (Cheap), insurance bought after the flood (Rich), a lottery ticket (Lotto), an ice cube (time decay), a toll booth (spread). Bargain and insurance analogies appear only on contracts the scan flagged. Off shows plain trading terms.
+
 ## Quick start
 
 ```bash
@@ -84,6 +91,7 @@ Note: Yahoo sometimes rate-limits requests from cloud servers, so test the deplo
 ```bash
 .venv\Scripts\python -B tests\test_scanner.py   # offline: maths, scan rules, regression cases, Tkinter tab
 .venv\Scripts\python -B tests\test_api.py       # offline: API statuses, field errors, exact rows (Yahoo stubbed)
+node tests\test_tickets.js                       # offline: trade-ticket maths and analogy gating
 .venv\Scripts\python tests\simulate_api.py      # live smoke test; needs the server running; exits 1 on any mismatch
 ```
 

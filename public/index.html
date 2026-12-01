@@ -140,6 +140,60 @@
   .chart.max .plot .tick, .chart.max .plot .axt, .chart.max .plot .rlabel { font-size: 12px; }
   .chart-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 49; }
   body.noscroll { overflow: hidden; }
+
+  /* ---------- presets, advanced settings ---------- */
+  :root { --warn: #9a6700; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --warn: #d29922; } }
+  :root[data-theme="dark"] { --warn: #d29922; }
+  .presets { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 6px; }
+  .presets .plabel { font-size: 12px; color: var(--muted); margin-right: 2px; }
+  .presets button[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  #advBtn { margin-left: auto; }
+  #advBtn[aria-expanded="true"] { background: var(--soft); }
+  #presetHelp { margin: 0 0 10px; }
+  fieldset.collapsed .adv { display: none; }
+
+  /* ---------- market weather ---------- */
+  .weather { display: flex; gap: 10px; align-items: flex-start; border-radius: 6px; padding: 8px 12px; margin: 0 0 10px;
+             background: var(--soft); border-left: 4px solid var(--muted); }
+  .weather.success { border-left-color: var(--pos); } .weather.warning { border-left-color: var(--warn); }
+  .weather .wk { font-size: 12px; color: var(--muted); white-space: nowrap; padding-top: 1px; }
+
+  /* ---------- trade tickets ---------- */
+  .tickets { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr)); }
+  .ticket { all: unset; box-sizing: border-box; display: block; cursor: pointer; background: var(--panel); border: 1px solid var(--border);
+            border-radius: 10px; padding: 12px 14px; color: var(--text); font: inherit; }
+  .ticket:hover { border-color: var(--muted); }
+  .ticket:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .ticket.sel { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .t-head { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .t-title { font-weight: 600; }
+  .t-bet { font-size: 12px; color: var(--muted); }
+  .t-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-start; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; line-height: 1.2; padding: 3px 8px; border-radius: 999px;
+          background: color-mix(in srgb, var(--muted) 14%, transparent); color: var(--text); }
+  .chip-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: none; }
+  .chip-success { background: color-mix(in srgb, var(--pos) 14%, transparent); color: var(--pos); } .chip-success .chip-dot { background: var(--pos); }
+  .chip-danger { background: color-mix(in srgb, var(--neg) 14%, transparent); color: var(--neg); } .chip-danger .chip-dot { background: var(--neg); }
+  .chip-warning { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); } .chip-warning .chip-dot { background: var(--warn); }
+  .chip-accent { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); } .chip-accent .chip-dot { background: var(--accent); }
+  .t-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
+  @media (max-width: 560px) { .t-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .t-m { background: var(--soft); border-radius: 6px; padding: 7px 10px; }
+  .t-k { font-size: 12px; color: var(--muted); }
+  .t-v { font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .t-v.neg { color: var(--neg); }
+  .t-melt { margin-top: 10px; font-size: 12px; color: var(--muted); }
+  .t-row { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .t-bar { height: 8px; border-radius: 4px; background: var(--soft); overflow: hidden; margin: 5px 0 4px; }
+  .t-fill { height: 100%; background: var(--s1); border-radius: 4px; }
+  .t-fill.hot { background: var(--neg); }
+  .t-an { font-size: 13px; color: var(--muted); margin: 8px 0 0; line-height: 1.5; }
+  #moreTickets { margin-top: 10px; }
+  .step .analogy { color: var(--text); border-left: 3px solid var(--warn); padding-left: 8px; }
+
+  /* Analogy mode off hides every analogy line */
+  body:not(.analogy-on) .analogy { display: none; }
 </style>
 </head>
 <body>
@@ -147,6 +201,7 @@
   <div class="top">
     <h1>Options Scanner <span class="viewtag" id="viewTag">Beginner view</span></h1>
     <div class="topbtns">
+      <button id="analogyBtn" type="button" aria-pressed="true" title="Explain figures with everyday money analogies (on) or in plain trading terms (off)">💡 Analogy mode: on</button>
       <button id="themeBtn" type="button" title="Switch between sunny (light) and dark colours">☀️ Sunny</button>
       <button id="viewBtn" type="button" title="Switch between plain-English explanations and a dense trader layout">Switch to Pro view</button>
     </div>
@@ -155,7 +210,15 @@
     and clicking any result row shows step by step how its numbers were worked out. A learning tool, not financial advice.</p>
 
   <form id="f">
-    <fieldset>
+    <div class="presets" role="group" aria-label="Risk profile">
+      <span class="plabel">Risk profile</span>
+      <button type="button" data-preset="cautious" aria-pressed="false">Cautious</button>
+      <button type="button" data-preset="balanced" aria-pressed="true">Balanced</button>
+      <button type="button" data-preset="bold" aria-pressed="false">Bold</button>
+      <button type="button" id="advBtn" aria-expanded="false" aria-controls="fs">⚙ Advanced settings</button>
+    </div>
+    <p class="note" id="presetHelp"></p>
+    <fieldset id="fs" class="collapsed">
       <legend>Scan Settings</legend>
       <label><b>Ticker</b><input name="ticker" value="SPY" required maxlength="16" autocapitalize="characters">
         <small>The stock or ETF whose options you want to scan, e.g. SPY, AAPL.</small></label>
@@ -167,17 +230,17 @@
         <small>Days to expiry, lowest. 0 includes options expiring today.</small></label>
       <label><b>Max DTE</b><input name="max_dte" type="number" min="0" max="730" step="1" required value="45">
         <small>Days to expiry, highest. Time decay is fastest in the last ~30 days.</small></label>
-      <label><b>Min Volume</b><input name="min_volume" type="number" min="0" required value="50">
+      <label class="adv"><b>Min Volume</b><input name="min_volume" type="number" min="0" required value="50">
         <small>Skip contracts that traded fewer than this many today (illiquid).</small></label>
-      <label><b>Min Open Interest</b><input name="min_oi" type="number" min="0" required value="10">
+      <label class="adv"><b>Min Open Interest</b><input name="min_oi" type="number" min="0" required value="10">
         <small>Skip contracts with fewer than this many open positions (as of last close).</small></label>
-      <label><b>UOA Vol/OI &ge;</b><input name="uoa_ratio" type="number" min="0" required step="any" value="1.0">
+      <label class="adv"><b>UOA Vol/OI &ge;</b><input name="uoa_ratio" type="number" min="0" required step="any" value="1.0">
         <small>Flag as unusual when today's volume is at least this multiple of open positions.</small></label>
-      <label><b>Edge % &ge;</b><input name="edge_pct" type="number" min="0" required step="any" value="5">
+      <label class="adv"><b>Edge % &ge;</b><input name="edge_pct" type="number" min="0" required step="any" value="5">
         <small>Flag as mispriced when price differs from the model by at least this %.</small></label>
-      <label><b>Max Spread %</b><input name="max_spread_pct" type="number" min="0" required step="any" value="10">
+      <label class="adv"><b>Max Spread %</b><input name="max_spread_pct" type="number" min="0" required step="any" value="10">
         <small>Widest bid-ask gap allowed, as % of price. Wide gaps cost you to trade.</small></label>
-      <label><b>Min Mid Price</b><input name="min_price" type="number" min="0" required step="any" value="0.10">
+      <label class="adv"><b>Min Mid Price</b><input name="min_price" type="number" min="0" required step="any" value="0.10">
         <small>Ignore options cheaper than this per share ($0.10 = $10 per contract).</small></label>
     </fieldset>
     <div class="bar">
@@ -192,8 +255,16 @@
 
   <section class="box" id="sumBox" hidden>
     <h2>Market read for <span id="sumTicker"></span></h2>
+    <div class="weather" id="weather" hidden><span class="wk">Market weather</span><span id="weatherText"></span></div>
     <div class="cards" id="cards"></div>
     <div id="marketCharts"></div>
+  </section>
+
+  <section class="box" id="ticketBox" hidden>
+    <h2>Trade tickets</h2>
+    <p class="note" id="ticketHint">If you bought one contract at the mid: what it costs, the most you could lose, and what has to happen to make money. Click a ticket for the full working.</p>
+    <div class="tickets" id="tickets"></div>
+    <button type="button" id="moreTickets" hidden>Show more tickets</button>
   </section>
 
   <section class="box" id="workBox" hidden>
@@ -223,6 +294,7 @@
     that strike: it means "rich or cheap versus the options around it", not risk-free profit.</p>
 </main>
 <script src="charts.js"></script>
+<script src="tickets.js"></script>
 <script>
 // ---------- static text ----------
 const MODES = [
@@ -414,7 +486,79 @@ function render() {
     th.classList.toggle("sorted", on);
     th.dataset.dir = on ? (sortDesc ? " ▼" : " ▲") : "";
   });
+  renderTickets();
 }
+
+// ---------- trade tickets (follow the table's order) ----------
+let ticketLimit = 6;
+function pickRow(r) {
+  selected = r;
+  render();
+  showWorking(r);
+  $("workBox").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+function renderTickets() {
+  if (!data || !rows.length) { $("ticketBox").hidden = true; return; }
+  const shown = ScanTickets.render($("tickets"), data, rows, { limit: ticketLimit, selected, onPick: pickRow });
+  $("ticketBox").hidden = shown === 0;
+  const more = rows.length > shown && shown >= ticketLimit;
+  $("moreTickets").hidden = !more;
+  if (more) $("moreTickets").textContent = `Show ${Math.min(6, rows.length - shown)} more tickets (${shown} of ${rows.length} shown; the table lists all)`;
+}
+$("moreTickets").addEventListener("click", () => { ticketLimit += 6; renderTickets(); });
+
+// ---------- market weather ----------
+function renderWeather() {
+  const w = data ? ScanTickets.weather(data.summary, analogyOn) : null;
+  $("weather").hidden = !w;
+  if (!w) return;
+  $("weather").className = "weather " + w.tone;
+  $("weatherText").textContent = w.text;
+}
+
+// ---------- risk presets and advanced settings ----------
+const PRESET_FIELDS = ["min_volume", "min_oi", "uoa_ratio", "edge_pct", "max_spread_pct", "min_price"];
+let presetName = "balanced";
+function showPreset() {
+  document.querySelectorAll("[data-preset]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.preset === presetName)));
+  $("presetHelp").textContent = ScanTickets.presetText(presetName, analogyOn);
+}
+document.querySelectorAll("[data-preset]").forEach(b => b.addEventListener("click", () => {
+  presetName = b.dataset.preset;
+  const p = ScanTickets.PRESETS[presetName];
+  PRESET_FIELDS.forEach(k => { form[k].value = p[k]; });
+  showPreset();
+}));
+PRESET_FIELDS.forEach(k => form[k].addEventListener("input", () => {
+  const match = Object.entries(ScanTickets.PRESETS).find(([, p]) => PRESET_FIELDS.every(f => +form[f].value === p[f]));
+  presetName = match ? match[0] : "custom";
+  showPreset();
+}));
+function setAdvanced(open) {
+  $("fs").classList.toggle("collapsed", !open);
+  $("advBtn").setAttribute("aria-expanded", String(open));
+  $("advBtn").textContent = open ? "⚙ Hide advanced settings" : "⚙ Advanced settings";
+  try { localStorage.setItem("scannerAdvanced", open ? "1" : "0"); } catch (e) {}
+}
+$("advBtn").addEventListener("click", () => setAdvanced($("fs").classList.contains("collapsed")));
+
+// ---------- analogy mode ----------
+let analogyOn = true;
+try { analogyOn = localStorage.getItem("scannerAnalogy") !== "off"; } catch (e) {}
+function applyAnalogy() {
+  document.body.classList.toggle("analogy-on", analogyOn);
+  $("analogyBtn").setAttribute("aria-pressed", String(analogyOn));
+  $("analogyBtn").textContent = analogyOn ? "💡 Analogy mode: on" : "💡 Analogy mode: off";
+  showPreset();
+  renderWeather();
+  if (selected) showWorking(selected);
+  renderTickets();
+}
+$("analogyBtn").addEventListener("click", () => {
+  analogyOn = !analogyOn;
+  try { localStorage.setItem("scannerAnalogy", analogyOn ? "on" : "off"); } catch (e) {}
+  applyAnalogy();
+});
 
 $("head").addEventListener("click", e => {
   const k = e.target.closest("th")?.dataset.k;
@@ -433,10 +577,7 @@ $("head").addEventListener("click", e => {
 $("body").addEventListener("click", e => {
   const tr = e.target.closest("tr");
   if (!tr) return;
-  selected = rows[+tr.dataset.i];
-  render();
-  showWorking(selected);
-  $("workBox").scrollIntoView({ behavior: "smooth", block: "start" });
+  pickRow(rows[+tr.dataset.i]);
 });
 
 // ---------- summary cards with working ----------
@@ -479,6 +620,7 @@ function renderSummary(t, s) {
   $("cards").innerHTML = cards.map(([k, v, p, c]) =>
     `<div class="card"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div><p>${esc(p)}</p>${c ? `<div class="calc">${esc(c)}</div>` : ""}</div>`).join("");
   $("sumBox").hidden = false;
+  renderWeather();
   if (marketDrawnFor !== data) {  // keep the chosen chart expiry when only the view changes
     marketDrawnFor = data;
     try { ScanCharts.market($("marketCharts"), data); } catch (err) { console.error(err); $("marketCharts").textContent = ""; }
@@ -615,8 +757,10 @@ function showWorking(r) {
     ? "Yahoo's stock quote: this expiry's call and put quotes were too wide, too few or did not agree on a price, so no Rich/Cheap verdict is given here"
     : "the price this expiry's option quotes imply, via put-call parity";
   $("workHint").textContent = `Spot S = ${f(S)} (${spotWhy}), strike K = ${f(K)}, risk-free rate r = ${pct(rr)}, dividend yield q = ${pct(q)}. Small differences in the last decimal come from rounding.`;
-  $("steps").innerHTML = steps.map(([t, c, p]) =>
-    `<div class="step"><h3>${esc(t)}</h3><div class="calc">${esc(c)}</div><p>${esc(p)}</p></div>`).join("");
+  $("steps").innerHTML = steps.map(([t, c, p]) => {
+    const a = analogyOn ? ScanTickets.stepAnalogy(parseInt(t, 10), r, data) : "";
+    return `<div class="step"><h3>${esc(t)}</h3><div class="calc">${esc(c)}</div><p>${esc(p)}</p>${a ? `<p class="analogy">${esc(a)}</p>` : ""}</div>`;
+  }).join("");
   try { ScanCharts.contract($("contractCharts"), data, r); } catch (err) { console.error(err); $("contractCharts").textContent = ""; }
 }
 
@@ -631,7 +775,10 @@ function fieldError(e) {
   return `${FIELD_LABEL[f] || f}: ${what}.`;
 }
 function clearResults() {
-  data = null; rows = []; sortKey = null; selected = null; marketDrawnFor = null;
+  data = null; rows = []; sortKey = null; selected = null; marketDrawnFor = null; ticketLimit = 6;
+  $("ticketBox").hidden = true;
+  $("tickets").textContent = "";
+  $("weather").hidden = true;
   $("body").innerHTML = "";
   $("cards").innerHTML = "";
   $("marketCharts").textContent = "";
@@ -662,7 +809,7 @@ form.addEventListener("submit", async e => {
       const x = d.detail;
       throw new Error(typeof x === "string" ? x : Array.isArray(x) ? x.map(fieldError).join(" ") : `Request failed (${res.status}).`);
     }
-    data = d; rows = d.rows; sortKey = null; selected = null;
+    data = d; rows = d.rows; sortKey = null; selected = null; ticketLimit = 6;
     renderSummary(d.ticker, d.summary);
     const stale = d.contracts && d.two_sided / d.contracts < 0.5;
     const sq = d.summary.spot_quoted, si = d.summary.spot;
@@ -739,6 +886,10 @@ showThemeBtn();
 
 applyView();
 showModeHelp();
+let advStored = null;
+try { advStored = localStorage.getItem("scannerAdvanced"); } catch (e) {}
+setAdvanced(advStored === null ? pro : advStored === "1");  // Pro view starts with every setting visible
+applyAnalogy();
 </script>
 </body>
 </html>
