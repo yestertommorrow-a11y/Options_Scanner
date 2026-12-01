@@ -166,6 +166,8 @@
   .ticket:hover { border-color: var(--muted); }
   .ticket:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .ticket.sel { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .ticket.limited { border-style: dashed; }
+  .t-limited { font-size: 13px; color: var(--muted); margin: 10px 0 0; line-height: 1.5; }
   .t-head { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
   .t-title { font-weight: 600; }
   .t-bet { font-size: 12px; color: var(--muted); }
@@ -521,8 +523,12 @@ const PRESET_FIELDS = ["min_volume", "min_oi", "uoa_ratio", "edge_pct", "max_spr
 let presetName = "balanced";
 function showPreset() {
   document.querySelectorAll("[data-preset]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.preset === presetName)));
-  $("presetHelp").textContent = ScanTickets.presetText(presetName, analogyOn);
+  // Describe what the selected scan type actually enforces on every result (spread and price are
+  // not checked for unusual-activity matches), using the values currently in the form.
+  const vals = Object.fromEntries(PRESET_FIELDS.map(k => [k, +form[k].value]));
+  $("presetHelp").textContent = ScanTickets.presetText(presetName, analogyOn, form.mode.value, vals);
 }
+form.mode.addEventListener("change", () => showPreset());
 document.querySelectorAll("[data-preset]").forEach(b => b.addEventListener("click", () => {
   presetName = b.dataset.preset;
   const p = ScanTickets.PRESETS[presetName];
@@ -541,6 +547,20 @@ function setAdvanced(open) {
   try { localStorage.setItem("scannerAdvanced", open ? "1" : "0"); } catch (e) {}
 }
 $("advBtn").addEventListener("click", () => setAdvanced($("fs").classList.contains("collapsed")));
+// A required field hidden inside collapsed Advanced settings can block submission with no visible
+// field to fix. Before the browser validates (submit-button click, which Enter also triggers) and
+// on any "invalid" event, open the settings and focus the first invalid field so its message shows.
+// Uses the read-only validity state: checkValidity() would itself fire "invalid" events and
+// re-enter the listener below.
+function revealInvalid() {
+  const bad = [...form.querySelectorAll(".adv input")].find(i => !i.validity.valid);
+  if (!bad) return false;
+  if ($("fs").classList.contains("collapsed")) setAdvanced(true);
+  bad.focus();
+  return true;
+}
+$("scan").addEventListener("click", () => { revealInvalid(); });
+form.addEventListener("invalid", e => { if (e.target.closest(".adv")) revealInvalid(); }, true);
 
 // ---------- analogy mode ----------
 let analogyOn = true;

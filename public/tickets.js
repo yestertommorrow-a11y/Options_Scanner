@@ -46,11 +46,31 @@
     return e;
   }
 
+  // ---------- can this row be shown as a trade ticket? ----------
+  // Figures need a live, non-crossed quote (the mid is a price you could deal near) and an IV
+  // derived from quotes ("mid": this contract's own; "pair": the out-of-the-money option at the
+  // same strike). A last trade, a crossed quote, a rejected price or Yahoo's IV is never shown
+  // as an entry cost: the card says why instead.
+  function ticketStatus(row) {
+    const live = row.quote ? row.quote === "live" : (row.bid > 0 && row.ask > 0 && row.ask >= row.bid);
+    if (row.quote === "crossed" || row.iv_source === "crossed")
+      return { ok: false, reason: "Crossed quote (bid above ask), so there is no tradable price." };
+    if (row.iv_source === "rejected")
+      return { ok: false, reason: "The quoted price is outside what any volatility can produce, which almost always means a data error." };
+    if (!live)
+      return { ok: false, reason: `No live bid and ask${fin(row.last) && row.last > 0 ? `: the last trade (${usd(row.last, 2)}) may be stale` : ""}.` };
+    if (row.iv_source !== "mid" && row.iv_source !== "pair")
+      return { ok: false, reason: "No IV could be derived from the quotes, so the model figures would rest on Yahoo's estimate." };
+    if (!(fin(row.mid) && row.mid > 0 && fin(row.iv) && row.iv > 0))
+      return { ok: false, reason: "No usable price for this contract." };
+    return { ok: true, reason: "" };
+  }
+
   // ---------- the numbers on one ticket ----------
   function ticket(row, d) {
     const S = row.spot_used ?? d.summary.spot, r = d.r, q = d.q, K = row.strike, isCall = row.type === "call";
     const mid = row.mid, iv = row.iv, T = Math.max(row.dte, 0.5) / 365;
-    if (!(fin(mid) && mid > 0 && fin(iv) && iv > 0 && fin(S))) return null;
+    if (!ticketStatus(row).ok || !fin(S)) return null;
     const be = isCall ? K + mid : K - mid;
     const pUp = pAbove(S, be, T, r, q, iv);
     const intr = Math.max(isCall ? S - K : K - S, 0);
@@ -59,15 +79,20 @@
     // share of time value gone after half the remaining days, price and IV unchanged
     const vNow = bs(S, K, T, r, q, iv, isCall);
     const tvNow = vNow - intr, tvHalf = bs(S, K, T / 2, r, q, iv, isCall) - intr;
-    // Actual change over the next calendar day (price and IV unchanged). Theta is an instant
-    // rate and, for options with about a day left, overstates what can still be lost.
-    const dayChange = (bs(S, K, Math.max(T - 1 / 365, 0), r, q, iv, isCall) - vNow) * 100;
+    // Melt is measured on the QUOTED premium: the model says what share of its own time value goes
+    // over the next calendar day (price and IV unchanged); that share is applied to the time value
+    // in the quoted mid. Using the model's dollars directly broke when the model mark differs from
+    // the quote (e.g. paired IV), and theta overstates the loss with about a day left. The result
+    // can never exceed the time value you actually pay for.
+    const tvTomorrow = bs(S, K, Math.max(T - 1 / 365, 0), r, q, iv, isCall) - intr;
+    const meltShare = tvNow > 1e-9 ? Math.max(0, Math.min(1, (tvNow - Math.max(tvTomorrow, 0)) / tvNow)) : 0;
+    const dayChange = -meltShare * tv * 100;
     return {
       S, K, isCall, mid, T, days: Math.max(row.dte, 0),
       cost: mid * 100, maxLoss: mid * 100, be, move: be / S - 1,
       pProfit: isCall ? pUp : (be > 0 ? 1 - pUp : 0),
-      theta: dayChange,                                            // $ per contract over the next day
-      thetaPct: dayChange / (mid * 100),
+      theta: dayChange,                     // $ per contract over the next day, <= 0, |.| <= time value
+      thetaPct: dayChange / (mid * 100),    // share of the quoted premium
       tv: tv * 100, tvShare: Math.min(1, tv / mid),
       halfLost: tvNow > 1e-6 ? Math.max(0, Math.min(1, (tvNow - tvHalf) / tvNow)) : null,
       toll: live && fin(row.ask) && fin(row.bid) ? (row.ask - row.bid) * 100 : null,
@@ -76,11 +101,14 @@
   }
 
   // ---------- signal chips ----------
+  // Delta groups are PRICE SENSITIVITY (cents per $1 in the stock), not odds: a long-dated, high-IV
+  // option can have delta 0.5 and a 10% model chance of profit. Odds live only in the explicitly
+  // risk-neutral "Model chance of profit" figure.
   const BUCKET_CHIP = {
-    "Lotto": ["Lotto ticket", "danger", "ticket"],
-    "Sensible": ["Long shot", "neutral", "target"],
-    "Directional": ["Coin flip", "accent", "arrows-up-down"],
-    "Deep ITM": ["Stock-like", "neutral", "building-bank"],
+    "Lotto": ["Lotto · Δ under 0.15", "danger", "ticket"],
+    "Sensible": ["Low sensitivity · Δ 0.15–0.35", "neutral", "target"],
+    "Directional": ["Half-speed · Δ 0.35–0.65", "accent", "arrows-up-down"],
+    "Deep ITM": ["Stock-like · Δ over 0.65", "neutral", "building-bank"],
   };
   function chips(row) {
     const out = [];
@@ -91,7 +119,8 @@
     if ((m = sig.match(/Rich vs ref IV \(-(\d+)%\)/))) out.push({ text: `Rich vs neighbours −${m[1]}%`, tone: "danger", icon: "flame" });
     if ((m = sig.match(/Tight spread ([\d.]+)%/))) out.push({ text: `Tight spread ${m[1]}%`, tone: "accent", icon: "arrows-minimize" });
     const b = BUCKET_CHIP[row.bucket];
-    if (b) out.push({ text: b[0], tone: b[1], icon: b[2], title: `Delta group: ${row.bucket}` });
+    if (b) out.push({ text: b[0], tone: b[1], icon: b[2],
+                      title: `Delta group ${row.bucket}: moves about ${fin(row.delta) ? Math.round(Math.abs(row.delta) * 100) : "?"} cents per $1 in the stock. This is sensitivity, not the chance of profit.` });
     // The expiry's option quotes did not confirm a price, so Yahoo's (possibly stale) stock quote
     // was used: break-even move, chance of profit and melt all lean on that price.
     if (row.spot_source === "quote")
@@ -118,14 +147,14 @@
       else lines.push(`Like paying $${(cents / 100).toFixed(2)} for a dollar of protection, the way people overpay for flood insurance after the river rises. Sellers of rich options collect that extra; buyers need a bigger move to win.`);
     }
     if (row.bucket === "Lotto")
-      lines.push(`Like a weekly lottery ticket: cheap at ${usd(t.cost)}, and usually worthless at expiry. ` +
+      lines.push(`Like a lottery ticket: cheap at ${usd(t.cost)}, and the model gives it about ${pc(t.pProfit)} chance of finishing past break-even. ` +
         (t.halfLost != null ? `If ${und} stays put, about ${pc(t.halfLost)} of the time value melts in the first half of the ${t.days <= 1 ? "time" : t.days + " days"} left, so the move has to come soon.` : ""));
     else if (row.bucket === "Directional")
       lines.push(`Like riding alongside the stock with a smaller deposit: it moves about half as much as ${und}, but the ice cube still melts ${t.theta != null && t.theta < -0.5 ? meltWords(t) : "every day"} while you wait.`);
     else if (row.bucket === "Deep ITM")
       lines.push(`Like owning the stock on a deposit: it moves almost dollar for dollar with ${und}, and most of the price is real value rather than melting time value.`);
     else if (row.bucket === "Sensible")
-      lines.push(`Like backing a long-shot horse at fair odds: it needs a real move (${sgnPc(t.move)}) to pay, and the clock is against it.`);
+      lines.push(`Like a bet that only pays if ${und} moves ${sgnPc(t.move)} by expiry: the model gives that about ${pc(t.pProfit)}, and the clock is against it.`);
     if (t.tollPct != null && t.tollPct > 0.05)
       lines.push(`Toll booth: buying at the ask and selling at the bid costs about ${usd(t.toll)} (${pc(t.tollPct, 1)}) before you've made a cent, like a currency exchange's buy/sell gap.`);
     return lines.slice(0, 2);
@@ -138,10 +167,10 @@
     let shown = 0;
     for (const row of rows) {
       if (shown >= limit) break;
-      const t = ticket(row, d);
-      if (!t) continue;
       shown++;
-      const card = el("button", "ticket" + (row === opts.selected ? " sel" : ""), root);
+      const status = ticketStatus(row);
+      const t = status.ok ? ticket(row, d) : null;
+      const card = el("button", "ticket" + (row === opts.selected ? " sel" : "") + (t ? "" : " limited"), root);
       card.type = "button";
       card.setAttribute("aria-label", `Open the worked example for ${row.expiry} ${row.strike} ${row.type}`);
       card.addEventListener("click", () => opts.onPick(row));
@@ -149,13 +178,19 @@
       const head = el("div", "t-head", card);
       const left = el("div", "", head);
       el("div", "t-title", left, `${d.ticker} ${usd(row.strike, row.strike % 1 ? 2 : 0)} ${row.type} · ${row.expiry} (${row.dte === 0 ? "expires today" : row.dte === 1 ? "1 day" : row.dte + " days"})`);
-      el("div", "t-bet", left, t.isCall ? `Bet: ${d.ticker} above ${usd(t.be, 2)} at expiry` : `Bet: ${d.ticker} below ${usd(t.be, 2)} at expiry`);
+      if (t) el("div", "t-bet", left, t.isCall ? `Bet: ${d.ticker} above ${usd(t.be, 2)} at expiry` : `Bet: ${d.ticker} below ${usd(t.be, 2)} at expiry`);
       const chipRow = el("div", "t-chips", head);
       for (const c of chips(row)) {
         const ch = el("span", `chip chip-${c.tone}`, chipRow);
         const ic = el("span", "chip-dot", ch); ic.setAttribute("aria-hidden", "true");
         ch.appendChild(document.createTextNode(c.text));
         if (c.title) ch.title = c.title;
+      }
+      if (!t) {
+        // No entry cost, break-even, odds or melt from a price you could not trade at.
+        el("p", "t-limited", card, `No ticket figures: ${status.reason || "no reliable price for this contract."} ` +
+          "It is listed because it passed the scan's filters. Click for the worked example.");
+        continue;
       }
 
       const grid = el("div", "t-grid", card);
@@ -168,9 +203,8 @@
       const melt = el("div", "t-melt", card);
       const top = el("div", "t-row", melt);
       el("span", "", top, t.days <= 1 ? "Melt by tomorrow (time decay)" : "Daily melt (time decay)");
-      el("span", "", top, t.theta == null ? "n/a"
-        : t.theta < -0.5 ? `${meltWords(t)} · ${pc(-t.thetaPct, 0)} of price`
-        : t.theta > 0.5 ? `gains ${meltWords(t)} (model value below intrinsic)` : "under $1 a day");
+      el("span", "", top, t.tv < 0.5 ? "no time value left to melt"
+        : t.theta < -0.5 ? `${meltWords(t)} · ${pc(-t.thetaPct, 0)} of price` : "under $1 a day");
       const bar = el("div", "t-bar", melt);
       const fill = el("div", "t-fill" + (row.bucket === "Lotto" ? " hot" : ""), bar);
       fill.style.width = (t.tvShare * 100).toFixed(1) + "%";
@@ -209,34 +243,47 @@
     balanced: { min_volume: 50, min_oi: 10, uoa_ratio: 1, edge_pct: 5, max_spread_pct: 10, min_price: 0.1 },
     bold: { min_volume: 10, min_oi: 0, uoa_ratio: 0.5, edge_pct: 3, max_spread_pct: 25, min_price: 0.05 },
   };
-  function presetText(name, analogyOn) {
-    const plain = {
-      cautious: "Only busy, cheap-to-trade contracts: volume ≥ 500, open interest ≥ 500, spread ≤ 5%, price ≥ $0.50, stronger signals.",
-      balanced: "The default filters: volume ≥ 50, open interest ≥ 10, spread ≤ 10%, price ≥ $0.10.",
-      bold: "Thin and wide-spread contracts included, weaker signals flagged: more results, more traps.",
-      custom: "Custom settings: open Advanced settings to see them.",
-    };
+  // Which thresholds the scanner applies to EVERY result of a scan type (mirrors run_scans in
+  // scanner_core.py: liquidity for all; UOA adds Vol/OI only; spread and price are checked only by
+  // Mispricing, Tight Spreads and, for price, Delta Bucket).
+  const APPLIES = {
+    "UOA + Mispricing": { all: ["min_volume", "min_oi"], note: "Unusual-activity matches are not filtered by spread or price, so a wide or cheap contract can still appear; mispricing matches also need spread ≤ {max_spread_pct}%, price ≥ ${min_price} and edge ≥ {edge_pct}%." },
+    "Unusual Activity": { all: ["min_volume", "min_oi", "uoa_ratio"], note: "Spread and price limits do not apply to this scan." },
+    "Mispricing": { all: ["min_volume", "min_oi", "max_spread_pct", "min_price", "edge_pct"], note: "" },
+    "Tight Spreads": { all: ["min_volume", "min_oi", "max_spread_pct", "min_price"], note: "" },
+    "Delta Bucket": { all: ["min_volume", "min_oi", "min_price"], note: "Spread limits do not apply to this scan." },
+  };
+  const LIMIT_TEXT = {
+    min_volume: v => `volume ≥ ${v}`, min_oi: v => `open interest ≥ ${v}`, uoa_ratio: v => `Vol/OI ≥ ${v}`,
+    max_spread_pct: v => `spread ≤ ${v}%`, min_price: v => `price ≥ $${Number(v).toFixed(2)}`, edge_pct: v => `edge ≥ ${v}%`,
+  };
+  function presetText(name, analogyOn, mode, values) {
+    const vals = values || PRESETS[name] || PRESETS.balanced;
+    const rule = APPLIES[mode] || APPLIES["UOA + Mispricing"];
+    const every = rule.all.map(k => LIMIT_TEXT[k](vals[k])).join(", ");
+    const note = rule.note.replace(/\{(\w+)\}/g, (_, k) => k === "min_price" ? Number(vals[k]).toFixed(2) : vals[k]);
+    const label = { cautious: "Cautious", balanced: "Balanced", bold: "Bold", custom: "Custom" }[name];
+    const plain = `${label}: every result has ${every}.` + (note ? " " + note : "");
     const ana = {
-      cautious: "Like sticking to blue-chip stocks: fewer finds, but every one trades in a deep, cheap market.",
+      cautious: "Like sticking to blue chips: fewer finds in busier markets.",
       balanced: "Like a mixed portfolio: the default trade-off between finding signals and avoiding thin markets.",
       bold: "Like hunting penny stocks: more finds, but wide tolls and stale prices can eat the profit before you start.",
       custom: "Your own mix of filters.",
     };
-    return (analogyOn ? ana[name] + " " : "") + plain[name];
+    return (analogyOn ? ana[name] + " " : "") + plain;
   }
 
   // ---------- analogy lines for the worked example ----------
   function stepAnalogy(stepNo, row, d) {
     const t = ticket(row, d);
-    if (!t) return "";
+    if (!t) return "";  // no analogy built on a price you could not trade at
     switch (stepNo) {
       case 2: return t.toll != null ? `Analogy: a toll booth you pay on the way in and again on the way out: about ${usd(t.toll)} per contract here.` : "";
       case 3: return `Analogy: time value is an ice cube. Intrinsic value is the part that doesn't melt; the ${usd(t.tv)} of time value melts to zero by expiry.`;
       case 7: return `Analogy: delta is how tightly you're roped to the stock. At ${Math.abs(row.delta).toFixed(2)} you move about ${Math.round(Math.abs(row.delta) * 100)} cents for every $1 it moves.`;
-      case 8: return t.theta == null ? "" : t.theta < 0
-        ? `Analogy: rent on a bet. Holding it one more day costs about ${usd(-t.theta)} per contract if nothing else changes` +
-          (t.days <= 1 ? " (with a day left, that's the rest of its time value: more than the instant rate above)." : ".")
-        : `Analogy: a deposit earning interest. This model value creeps up about ${usd(t.theta)} per contract over the next day toward intrinsic value.`;
+      case 8: return t.tv < 0.5 ? "Analogy: there is almost no ice left to melt: the price is nearly all intrinsic value."
+        : `Analogy: rent on a bet. Holding it one more day costs about ${usd(-t.theta)} per contract of the ${usd(t.tv)} time value you paid, if nothing else changes` +
+          (t.days <= 1 ? " (with a day left, that's most or all of it)." : ".");
       case 12: {
         if (!(fin(row.edge_pct) && row.theo > 0)) return "";
         const cents = Math.round(row.mid / row.theo * 100);
@@ -248,5 +295,5 @@
     }
   }
 
-  window.ScanTickets = { render, weather, presetText, stepAnalogy, PRESETS, ticket, chips, analogies };
+  window.ScanTickets = { render, weather, presetText, stepAnalogy, PRESETS, APPLIES, ticket, ticketStatus, chips, analogies };
 })();

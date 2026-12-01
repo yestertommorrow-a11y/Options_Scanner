@@ -32,17 +32,15 @@ const pAboveRef = (S, X, Ty, r, q, s) => NR((Math.log(S / X) + (r - q - s * s / 
 
 const data = { ticker: "TEST", r: 0.045, q: 0.0, summary: { spot: 100 } };
 const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, dte: 30, spot_used: 100, spot_source: "parity",
-  bid: 1.95, ask: 2.05, quote: "live", spread_pct: 5, signal: "UOA 2.0x", bucket: "Sensible", edge_pct: null, theo: null }, o);
+  bid: 1.95, ask: 2.05, last: 2, quote: "live", iv_source: "mid", spread_pct: 5, signal: "UOA 2.0x", bucket: "Sensible",
+  delta: 0.3, edge_pct: null, theo: null }, o);
 
-// 1. call: cost, max loss, break-even, chance of profit, one-day melt
+// 1. call: cost, max loss, break-even, chance of profit, toll
 {
-  const r = row({});
-  const t = T.ticket(r, data), Ty = 30 / 365;
+  const t = T.ticket(row({}), data), Ty = 30 / 365;
   check(t && near(t.cost, 200) && near(t.maxLoss, 200), "call cost / max loss");
   check(near(t.be, 107) && near(t.move, 0.07), `call break-even ${t.be} move ${t.move}`);
   check(near(t.pProfit, pAboveRef(100, 107, Ty, 0.045, 0, 0.25), 1e-5), `call chance of profit ${t.pProfit}`);
-  const day = (bsRef(100, 105, Ty - 1 / 365, 0.045, 0, 0.25, true) - bsRef(100, 105, Ty, 0.045, 0, 0.25, true)) * 100;
-  check(near(t.theta, day, 1e-3) && t.theta < 0, `call one-day change ${t.theta} vs ${day}`);
   check(near(t.toll, 10, 1e-9) && near(t.tollPct, 0.05), "toll = (ask - bid) x 100");
 }
 // 2. put: break-even below, chance of profit is the lower tail; break-even <= 0 means 0
@@ -50,41 +48,103 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   const t = T.ticket(row({ type: "put", strike: 95, mid: 1.5 }), data);
   check(near(t.be, 93.5) && t.move < 0, "put break-even");
   check(near(t.pProfit, 1 - pAboveRef(100, 93.5, 30 / 365, 0.045, 0, 0.25), 1e-5), `put chance of profit ${t.pProfit}`);
-  const z = T.ticket(row({ type: "put", strike: 1, mid: 2 }), data);
-  check(z.pProfit === 0, "put with break-even below zero has no chance of profit");
+  check(T.ticket(row({ type: "put", strike: 1, mid: 2 }), data).pProfit === 0, "put with break-even below zero has no chance of profit");
 }
-// 3. melt is capped: with about a day left it can't exceed what's left of the price
-for (const dte of [0, 1]) {
-  const t = T.ticket(row({ dte, strike: 101, mid: 1.2, iv: 0.3 }), data);
-  check(t.theta <= 0 && -t.theta <= t.cost + 1e-9 && -t.thetaPct <= 1 + 1e-9, `dte ${dte}: melt ${t.theta} exceeds cost ${t.cost}`);
-}
-// 4. unusable rows give no ticket
-for (const bad of [{ mid: null }, { mid: 0 }, { iv: null }, { iv: 0 }, { spot_used: null, summary: true }]) {
-  const d = bad.summary ? { ...data, summary: { spot: null } } : data;
-  check(T.ticket(row(bad), d) === null, `no ticket for ${JSON.stringify(bad)}`);
-}
-// 5. toll unknown without a live quote
-check(T.ticket(row({ quote: "none" }), data).toll === null, "toll must be unknown without a live quote");
 
-// 6. analogy gating: bargain / insurance lines only on contracts flagged Cheap or Rich
+// 3. FINDING 1 (high): no entry figures from rejected, crossed, stale or non-quote prices
+{
+  const cases = [
+    [{ iv_source: "rejected", mid: 150, bid: 149.5, ask: 150.5 }, /outside what any volatility/],
+    [{ quote: "crossed", iv_source: "crossed", bid: 4.2, ask: 3.8, mid: 4 }, /Crossed quote/],
+    [{ quote: "none", iv_source: "yahoo", bid: 0, ask: 0, mid: 2, last: 2 }, /No live bid and ask: the last trade \(\$2\.00\)/],
+    [{ quote: "live", iv_source: "yahoo" }, /No IV could be derived/],
+    [{ mid: 0 }, /No usable price/],
+    [{ iv: null }, /No usable price/],
+  ];
+  for (const [o, re] of cases) {
+    const r = row(o), st = T.ticketStatus(r);
+    check(!st.ok && re.test(st.reason), `${JSON.stringify(o)}: status ${JSON.stringify(st)}`);
+    check(T.ticket(r, data) === null, `${JSON.stringify(o)}: ticket figures must be withheld`);
+    check(T.stepAnalogy(3, r, data) === "" && T.stepAnalogy(8, r, data) === "", `${JSON.stringify(o)}: no analogy on an untradable price`);
+  }
+  check(T.ticketStatus(row({ iv_source: "pair" })).ok, "paired IV with a live quote is usable");
+  check(T.ticket(row({ spot_used: null }), { ...data, summary: { spot: null } }) === null, "no figures without a stock price");
+}
+
+// 4. FINDING 3: melt is measured on the quoted premium and never exceeds its time value
+{
+  // live ITM 1-day call, paired IV far above what the quote implies: model mark >> mid
+  const r = row({ strike: 100, mid: 1.10, iv_source: "pair", iv: 1.5, dte: 1, spot_used: 101, bid: 1.05, ask: 1.15 });
+  const t = T.ticket(r, data);
+  check(near(t.tv, 10, 1e-9), `quoted time value ${t.tv}`);
+  check(t.theta <= 0 && -t.theta <= t.tv + 1e-9, `melt ${-t.theta} exceeds quoted time value ${t.tv}`);
+  check(-t.thetaPct <= t.tv / t.cost + 1e-9, `melt share ${-t.thetaPct} exceeds time-value share`);
+  for (const dte of [0, 1, 2, 30, 365]) {
+    const u = T.ticket(row({ dte, strike: 101, mid: 1.2, iv: 0.3 }), data);
+    check(-u.theta <= u.tv + 1e-9 && -u.thetaPct <= 1 + 1e-9, `dte ${dte}: melt ${-u.theta} vs time value ${u.tv}`);
+  }
+  // the share comes from the model: same as the model's own one-day share of time value
+  const v = T.ticket(row({}), data), Ty = 30 / 365, intr = 0;
+  const share = (bsRef(100, 105, Ty, 0.045, 0, 0.25, true) - bsRef(100, 105, Ty - 1 / 365, 0.045, 0, 0.25, true)) /
+                (bsRef(100, 105, Ty, 0.045, 0, 0.25, true) - intr);
+  check(near(-v.theta, share * v.tv, 1e-3), `melt ${-v.theta} vs model share x quoted time value ${share * v.tv}`);
+  // deep ITM with no quoted time value: nothing to melt, and no positive "gain" from a European artefact
+  const w = T.ticket(row({ type: "put", strike: 130, mid: 30, bid: 29.9, ask: 30.1, iv_source: "pair", iv: 0.2, dte: 7 }), data);
+  check(w.tv === 0 && w.theta === 0, `deep ITM put melt ${w.theta}, time value ${w.tv}`);
+}
+
+// 5. FINDING 4: delta chips describe sensitivity, never odds
+{
+  for (const b of ["Lotto", "Sensible", "Directional", "Deep ITM"]) {
+    const c = T.chips(row({ bucket: b })).find(x => /Δ/.test(x.text));
+    check(c && !/coin flip|long shot|odds|chance/i.test(c.text) && /sensitivity, not the chance/.test(c.title), `${b} chip: ${c && c.text}`);
+  }
+  // a long-dated, high-IV call: delta near 0.5 but low odds; the ticket must not call it a coin flip
+  const r = row({ bucket: "Directional", delta: 0.5, dte: 365, iv: 1.2, strike: 100, mid: 45, bid: 44.5, ask: 45.5 });
+  const t = T.ticket(r, data);
+  const words = T.chips(r).map(c => c.text).join(" ") + " " + T.analogies(r, t, data).join(" ");
+  check(!/coin flip/i.test(words), "no coin-flip wording");
+  check(t.pProfit < 0.3, `model chance of profit ${t.pProfit} should be low here`);
+  check(/about \d+% chance/.test(T.analogies(row({ bucket: "Lotto", signal: "" }), T.ticket(row({ bucket: "Lotto", signal: "" }), data), data).join(" ")),
+        "Lotto analogy quotes the model chance, not 'usually worthless'");
+}
+
+// 6. FINDING 2: presets state what the selected scan enforces on every result
+{
+  const p = T.PRESETS.cautious;
+  const combined = T.presetText("cautious", false, "UOA + Mispricing", p);
+  check(/every result has volume ≥ 500, open interest ≥ 500\./.test(combined), `combined: ${combined}`);
+  check(/not filtered by spread or price/.test(combined), "combined scan must warn that UOA matches skip spread/price");
+  check(!/every result has[^.]*spread/.test(combined), "combined scan must not promise a spread limit on every result");
+  const tight = T.presetText("cautious", false, "Tight Spreads", p);
+  check(/every result has volume ≥ 500, open interest ≥ 500, spread ≤ 5%, price ≥ \$0\.50\./.test(tight), `tight: ${tight}`);
+  check(/Spread and price limits do not apply/.test(T.presetText("cautious", false, "Unusual Activity", p)), "UOA scan text");
+  check(/Spread limits do not apply/.test(T.presetText("bold", false, "Delta Bucket", T.PRESETS.bold)), "bucket scan text");
+  check(!/every one trades in a deep, cheap market/.test(T.presetText("cautious", true, "UOA + Mispricing", p)), "no overclaiming analogy");
+  // every mode the page offers has a rule
+  const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
+  for (const m of ["UOA + Mispricing", "Unusual Activity", "Mispricing", "Tight Spreads", "Delta Bucket"])
+    check(T.APPLIES[m] && html.includes(`"${m}"`), `rule for mode ${m}`);
+}
+
+// 7. analogy gating: bargain / insurance lines only on contracts flagged Cheap or Rich
 {
   const lines = (r) => T.analogies(r, T.ticket(r, data), data).join(" | ");
-  const uoaOnly = row({ edge_pct: 1.2, theo: 2.02 });
-  check(!/dollar for|flood insurance/.test(lines(uoaOnly)), "UOA-only row must not get a bargain/insurance line");
+  check(!/dollar for|flood insurance/.test(lines(row({ edge_pct: 1.2, theo: 2.02 }))), "UOA-only row must not get a bargain/insurance line");
   const cheap = row({ signal: "Cheap vs ref IV (+20%)", edge_pct: 20, theo: 2.4 });
   check(/a dollar for 83 cents/.test(lines(cheap)), `cheap line: ${lines(cheap)}`);
   const rich = row({ signal: "Rich vs ref IV (-20%)", edge_pct: -20, theo: 1.6 });
   check(/\$1\.25 for a dollar/.test(lines(rich)), `rich line: ${lines(rich)}`);
   check(T.analogies(row({}), T.ticket(row({}), data), data).length <= 2, "at most two analogy lines per ticket");
 }
-// 7. unconfirmed price: chip and caution line
+// 8. unconfirmed price: chip and caution line
 {
   const r = row({ spot_source: "quote" });
   check(T.chips(r).some(c => c.text === "Price unconfirmed"), "Price unconfirmed chip");
   check(/may not have updated/.test(T.analogies(r, T.ticket(r, data), data)[0] || ""), "unconfirmed-price analogy comes first");
   check(!T.chips(row({})).some(c => c.text === "Price unconfirmed"), "no chip when parity confirmed the price");
 }
-// 8. market weather
+// 9. market weather
 {
   const s = { atm_iv: 0.25, rv20: 0.32, iv_rv: 0.78 };
   check(T.weather(s, true).tone === "success" && /umbrellas look cheap/.test(T.weather(s, true).text), "cheap weather");
@@ -93,18 +153,29 @@ check(T.ticket(row({ quote: "none" }), data).toll === null, "toll must be unknow
   check(T.weather({ atm_iv: 0.25, rv20: 0, iv_rv: undefined }, true).tone === "neutral", "zero RV handled");
   check(T.weather({}, true) === null, "no ATM IV -> no weather line");
 }
-// 9. worked-example analogies
+// 10. worked-example analogies
 {
   check(/about a dollar for a dollar/.test(T.stepAnalogy(12, row({ edge_pct: 1, theo: 2.02 }), data)), "small edge reads as fair");
-  check(/rest of its time value/.test(T.stepAnalogy(8, row({ dte: 1, strike: 101, mid: 1.2 }), data)), "1-day rent wording");
+  check(/most or all of it/.test(T.stepAnalogy(8, row({ dte: 1, strike: 101, mid: 1.2 }), data)), "1-day rent wording");
   check(T.stepAnalogy(5, row({}), data) === "", "steps without an analogy return empty");
 }
-// 10. Balanced preset equals the page's default inputs (so the default view is "Balanced")
+// 11. Balanced preset equals the page's default inputs (so the default view is "Balanced")
 {
   const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
   const val = (name) => +html.match(new RegExp(`name="${name}"[^>]*value="([^"]+)"`))[1];
   const b = T.PRESETS.balanced;
   for (const k of Object.keys(b)) check(val(k) === b[k], `balanced preset ${k}=${b[k]} but the form default is ${val(k)}`);
+}
+
+// 12. FINDING 5: hidden invalid advanced fields are revealed, without re-entrant validation
+{
+  const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
+  const fn = (html.match(/function revealInvalid\(\) \{[\s\S]*?\n\}/) || [""])[0];
+  check(fn && /\.adv input/.test(fn) && /setAdvanced\(true\)/.test(fn) && /\.focus\(\)/.test(fn), "revealInvalid opens settings and focuses the field");
+  check(/validity\.valid/.test(fn) && !/checkValidity\(\)/.test(fn),
+        "revealInvalid must read validity.valid: checkValidity() fires 'invalid' and re-enters the listener (stack overflow)");
+  check(/addEventListener\("invalid"[\s\S]{0,80}revealInvalid/.test(html) && /\$\("scan"\)\.addEventListener\("click"[\s\S]{0,60}revealInvalid/.test(html),
+        "revealInvalid is wired to the scan button and to invalid events");
 }
 
 if (fails.length) {
