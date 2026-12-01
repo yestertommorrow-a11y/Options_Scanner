@@ -51,7 +51,22 @@
   // derived from quotes ("mid": this contract's own; "pair": the out-of-the-money option at the
   // same strike). A last trade, a crossed quote, a rejected price or Yahoo's IV is never shown
   // as an entry cost: the card says why instead.
-  function ticketStatus(row) {
+  // A premium must sit between the contract's intrinsic value and the most it could ever be worth
+  // (a call never above the stock, a put never above the strike). Checked on the contract's OWN
+  // quote, because a paired IV (borrowed from the out-of-the-money option) says nothing about it.
+  function premiumBoundsReason(row, S) {
+    const K = row.strike, mid = row.mid, isCall = row.type === "call";
+    if (!(fin(S) && S > 0 && fin(K) && fin(mid))) return "";
+    const tol = Math.max(0.05, 0.005 * S);
+    const cap = isCall ? S : K, intr = Math.max(isCall ? S - K : K - S, 0);
+    if (mid > cap + tol)
+      return `The quoted price (${usd(mid, 2)}) is more than the ${isCall ? "stock itself costs" : "strike pays out"} (${usd(cap, 2)}), which no option can be worth: almost certainly a data error.`;
+    if (mid < intr - tol)
+      return `The quoted price (${usd(mid, 2)}) is below the ${usd(intr, 2)} the option is already worth if exercised, which almost always means a data error.`;
+    return "";
+  }
+
+  function ticketStatus(row, d) {
     const live = row.quote ? row.quote === "live" : (row.bid > 0 && row.ask > 0 && row.ask >= row.bid);
     if (row.quote === "crossed" || row.iv_source === "crossed")
       return { ok: false, reason: "Crossed quote (bid above ask), so there is no tradable price." };
@@ -63,6 +78,8 @@
       return { ok: false, reason: "No IV could be derived from the quotes, so the model figures would rest on Yahoo's estimate." };
     if (!(fin(row.mid) && row.mid > 0 && fin(row.iv) && row.iv > 0))
       return { ok: false, reason: "No usable price for this contract." };
+    const bad = premiumBoundsReason(row, row.spot_used ?? (d && d.summary ? d.summary.spot : null));
+    if (bad) return { ok: false, reason: bad };
     return { ok: true, reason: "" };
   }
 
@@ -70,7 +87,7 @@
   function ticket(row, d) {
     const S = row.spot_used ?? d.summary.spot, r = d.r, q = d.q, K = row.strike, isCall = row.type === "call";
     const mid = row.mid, iv = row.iv, T = Math.max(row.dte, 0.5) / 365;
-    if (!ticketStatus(row).ok || !fin(S)) return null;
+    if (!ticketStatus(row, d).ok || !fin(S)) return null;
     const be = isCall ? K + mid : K - mid;
     const pUp = pAbove(S, be, T, r, q, iv);
     const intr = Math.max(isCall ? S - K : K - S, 0);
@@ -131,6 +148,9 @@
   }
 
   // ---------- analogies, built from the contract's own numbers ----------
+  // Bargain / insurance wording is allowed only for contracts the scan itself flagged Cheap or Rich.
+  const flaggedEdge = row => /Cheap vs ref IV|Rich vs ref IV/.test(String(row.signal || "")) && fin(row.edge_pct) && row.theo > 0;
+
   function analogies(row, t, d) {
     const lines = [];
     const und = d.ticker || "the stock";
@@ -141,7 +161,7 @@
     if ((m = sig.match(/UOA ([\d.]+)x/)))
       lines.push(`Like following footprints in the snow: ${m[1]}× more contracts traded today than were open yesterday, so someone moved money here. Footprints show where people went, not who was right.`);
     // Bargain / insurance analogies only for contracts the scan actually flagged Cheap or Rich.
-    if (/Cheap vs ref IV|Rich vs ref IV/.test(sig) && fin(row.edge_pct) && row.theo > 0) {
+    if (flaggedEdge(row)) {
       const cents = Math.round(row.mid / row.theo * 100);
       if (row.edge_pct > 0) lines.push(`Like buying a dollar for ${cents} cents: the market price sits below what the options around it imply. Bargains like this can also mean the crowd knows something the model doesn't.`);
       else lines.push(`Like paying $${(cents / 100).toFixed(2)} for a dollar of protection, the way people overpay for flood insurance after the river rises. Sellers of rich options collect that extra; buyers need a bigger move to win.`);
@@ -168,7 +188,7 @@
     for (const row of rows) {
       if (shown >= limit) break;
       shown++;
-      const status = ticketStatus(row);
+      const status = ticketStatus(row, d);
       const t = status.ok ? ticket(row, d) : null;
       const card = el("button", "ticket" + (row === opts.selected ? " sel" : "") + (t ? "" : " limited"), root);
       card.type = "button";
@@ -223,6 +243,12 @@
   function weather(s, analogyOn) {
     if (s.atm_iv == null) return null;
     const iv = s.atm_iv, rv = s.rv20, ratio = s.iv_rv;
+    // No cheap/expensive read unless the ATM IV came from live quotes (older servers send no flag).
+    if (s.atm_iv_verified !== true) return {
+      tone: "neutral",
+      text: analogyOn ? `The insurance price (${pc(iv)}) comes from Yahoo's estimate, not live quotes, so it isn't compared with the recent weather.`
+                      : `ATM IV ${pc(iv, 1)} is Yahoo's estimate (no live quotes at that strike), so no IV vs realised comparison is drawn.`,
+    };
     if (!fin(rv) || !fin(ratio)) return {
       tone: "neutral",
       text: analogyOn ? `Insurance is priced for ${pc(iv)} storms; there is no recent weather to compare with (the price has not moved).`
@@ -231,9 +257,9 @@
     if (!analogyOn) return { tone: ratio > 1.1 ? "warning" : ratio < 0.9 ? "success" : "neutral",
       text: `ATM IV ${pc(iv, 1)} vs 20-day realised ${pc(rv, 1)} · IV ÷ RV ${ratio.toFixed(2)}` };
     if (ratio < 0.9) return { tone: "success",
-      text: `Insurance is priced for ${pc(iv)} storms, but the weather has been ${pc(rv)}: umbrellas look cheap after recent rain. Buyers win if the rain keeps coming.` };
+      text: `Insurance is priced for ${pc(iv)} storms, but the weather has been ${pc(rv)}: umbrellas look cheap next to recent rain. That compares with the past; it doesn't forecast the next storm.` };
     if (ratio > 1.1) return { tone: "warning",
-      text: `Insurance is priced for ${pc(iv)} storms while the weather has been ${pc(rv)}: umbrellas cost more than recent rain justifies. If calm continues, the people selling insurance collect.` };
+      text: `Insurance is priced for ${pc(iv)} storms while the weather has been ${pc(rv)}: umbrellas cost more than recent rain would suggest. That compares with the past; it doesn't forecast calm or storms.` };
     return { tone: "neutral", text: `Insurance is priced for ${pc(iv)} storms and the weather has been ${pc(rv)}: umbrellas are priced about right.` };
   }
 
@@ -288,6 +314,8 @@
         if (!(fin(row.edge_pct) && row.theo > 0)) return "";
         const cents = Math.round(row.mid / row.theo * 100);
         if (Math.abs(row.edge_pct) < 2) return `Analogy: paying about a dollar for a dollar (${cents} cents): priced in line with the options around it.`;
+        // Same gate as the ticket card: bargain/insurance wording only when the scan flagged it.
+        if (!flaggedEdge(row)) return "Analogy: a price tag that differs from the neighbours', but the scan didn't flag it (spread, price or reference checks failed), so it's not a bargain or overpay signal.";
         return row.edge_pct > 0 ? `Analogy: buying a dollar for ${cents} cents.`
                                 : `Analogy: paying $${(cents / 100).toFixed(2)} for a dollar, like insurance bought after the flood.`;
       }

@@ -581,6 +581,12 @@ def summarize(chain: pd.DataFrame, spot: float, closes: pd.Series | None = None)
     atm_iv = float(e.loc[e["strike"] == atm_strike, "iv"].mean())
     out["atm_strike"] = float(atm_strike)
     out["atm_iv"] = atm_iv
+    # True only when every contract at the ATM strike has a live two-sided quote and an IV solved
+    # from quotes (its own mid, or the out-of-the-money option's at that strike), not Yahoo's IV.
+    at = e[e["strike"] == atm_strike]
+    out["atm_iv_verified"] = bool(
+        len(at) and "iv_source" in at and "quote" in at
+        and at["iv_source"].isin(["mid", "pair"]).all() and (at["quote"] == "live").all())
     out["exp_move"] = spot * atm_iv * math.sqrt(max(pick, 0.5) / 365.0)
 
     puts, calls = e[e["type"] == "put"], e[e["type"] == "call"]

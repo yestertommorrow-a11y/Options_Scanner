@@ -267,6 +267,15 @@ def test_summary(chain: pd.DataFrame, spot: float):
     check(s["skew_25d"] > 0, "synthetic chain has put skew but skew_25d <= 0")
     check(abs(s["iv_rv"] - s["atm_iv"] / s["rv20"]) < 1e-12, "IV/RV ratio")
     check(abs(s["skew_25d"] - (s["p25_iv"] - s["c25_iv"]) * 100) < 1e-9, "skew = put IV - call IV")
+    atm_rows = chain[(chain["dte"] == s["dte"]) & (chain["strike"] == s["atm_strike"])]
+    want = bool(atm_rows["iv_source"].isin(["mid", "pair"]).all() and (atm_rows["quote"] == "live").all())
+    check(s.get("atm_iv_verified") is want, f"atm_iv_verified {s.get('atm_iv_verified')} != {want}")
+    # Yahoo-fallback IV at the ATM strike must not count as verified (no cheap/expensive weather)
+    bad = chain.copy()
+    pick = s["dte"]
+    at = (bad["dte"] == pick) & (bad["strike"] == s["atm_strike"])
+    bad.loc[at, "iv_source"], bad.loc[at, "quote"] = "yahoo", "none"
+    check(sc.summarize(bad, spot, closes).get("atm_iv_verified") is False, "fallback ATM IV flagged unverified")
 
 
 def test_tkinter_tab(chain: pd.DataFrame):

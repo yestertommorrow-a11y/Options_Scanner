@@ -48,7 +48,7 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   const t = T.ticket(row({ type: "put", strike: 95, mid: 1.5 }), data);
   check(near(t.be, 93.5) && t.move < 0, "put break-even");
   check(near(t.pProfit, 1 - pAboveRef(100, 93.5, 30 / 365, 0.045, 0, 0.25), 1e-5), `put chance of profit ${t.pProfit}`);
-  check(T.ticket(row({ type: "put", strike: 1, mid: 2 }), data).pProfit === 0, "put with break-even below zero has no chance of profit");
+  check(T.ticket(row({ type: "put", strike: 2, mid: 2, bid: 1.99, ask: 2.01 }), data).pProfit === 0, "put with break-even at zero has no chance of profit");
 }
 
 // 3. FINDING 1 (high): no entry figures from rejected, crossed, stale or non-quote prices
@@ -146,11 +146,11 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
 }
 // 9. market weather
 {
-  const s = { atm_iv: 0.25, rv20: 0.32, iv_rv: 0.78 };
+  const s = { atm_iv: 0.25, rv20: 0.32, iv_rv: 0.78, atm_iv_verified: true };
   check(T.weather(s, true).tone === "success" && /umbrellas look cheap/.test(T.weather(s, true).text), "cheap weather");
-  check(T.weather({ atm_iv: 0.3, rv20: 0.2, iv_rv: 1.5 }, true).tone === "warning", "pricey weather");
+  check(T.weather({ atm_iv: 0.3, rv20: 0.2, iv_rv: 1.5, atm_iv_verified: true }, true).tone === "warning", "pricey weather");
   check(/IV ÷ RV 0\.78/.test(T.weather(s, false).text), "plain weather text");
-  check(T.weather({ atm_iv: 0.25, rv20: 0, iv_rv: undefined }, true).tone === "neutral", "zero RV handled");
+  check(T.weather({ atm_iv: 0.25, rv20: 0, iv_rv: undefined, atm_iv_verified: true }, true).tone === "neutral", "zero RV handled");
   check(T.weather({}, true) === null, "no ATM IV -> no weather line");
 }
 // 10. worked-example analogies
@@ -176,6 +176,47 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
         "revealInvalid must read validity.valid: checkValidity() fires 'invalid' and re-enters the listener (stack overflow)");
   check(/addEventListener\("invalid"[\s\S]{0,80}revealInvalid/.test(html) && /\$\("scan"\)\.addEventListener\("click"[\s\S]{0,60}revealInvalid/.test(html),
         "revealInvalid is wired to the scan button and to invalid events");
+}
+
+// 13. REVIEW 2, FINDING 1 (high): paired IV never vouches for an impossible premium
+{
+  const cases = [
+    [{ iv_source: "pair", strike: 90, mid: 125, bid: 124, ask: 126 }, /more than the stock itself costs/],   // call above the stock
+    [{ iv_source: "pair", type: "put", strike: 110, mid: 130, bid: 129, ask: 131 }, /more than the strike pays out/],
+    [{ iv_source: "pair", strike: 80, mid: 12, bid: 11.9, ask: 12.1 }, /below the \$20\.00 the option is already worth/],
+  ];
+  for (const [o, re] of cases) {
+    const r = row(o), st = T.ticketStatus(r, data);
+    check(!st.ok && re.test(st.reason), `${JSON.stringify(o)}: status ${JSON.stringify(st)}`);
+    check(T.ticket(r, data) === null, `${JSON.stringify(o)}: no cost / break-even / melt from an impossible quote`);
+  }
+  // spot falls back to the summary when the row has none
+  check(!T.ticketStatus(row({ iv_source: "pair", spot_used: undefined, strike: 90, mid: 125 }), data).ok, "bounds use the summary spot as fallback");
+  const okItm = row({ iv_source: "pair", strike: 90, mid: 10.6, bid: 10.5, ask: 10.7, delta: 0.8 });
+  check(T.ticketStatus(okItm, data).ok && T.ticket(okItm, data), "a sane in-the-money paired-IV quote still gets a ticket");
+}
+// 14. REVIEW 2, FINDING 2: no cheap/expensive weather from Yahoo-fallback ATM IV, and no profit forecasts
+{
+  for (const v of [false, undefined]) {
+    const w = T.weather({ atm_iv: 0.08, rv20: 0.22, iv_rv: 0.36, atm_iv_verified: v }, true);
+    check(w.tone === "neutral" && /Yahoo's estimate/.test(w.text) && !/cheap/.test(w.text), `unverified ATM IV (${v}) -> neutral, ${w.text}`);
+    check(/no IV vs realised comparison/.test(T.weather({ atm_iv: 0.08, rv20: 0.22, iv_rv: 0.36, atm_iv_verified: v }, false).text), "plain unverified text");
+  }
+  for (const ratio of [0.5, 1.5]) {
+    const t = T.weather({ atm_iv: 0.2, rv20: 0.2 / ratio, iv_rv: ratio, atm_iv_verified: true }, true).text;
+    check(!/win|collect|profit/i.test(t) && /doesn't forecast/.test(t), `weather must not predict who profits: ${t}`);
+  }
+}
+// 15. REVIEW 2, FINDING 3: worked example uses the same Cheap/Rich gate as the card
+{
+  const actOnly = row({ signal: "UOA 3.0x", edge_pct: 20, theo: 2.4, mid: 2, bid: 1.4, ask: 2.6, spread_pct: 60 });
+  const a = T.stepAnalogy(12, actOnly, data);
+  check(!/for 83 cents|dollar for \d+ cents|insurance/.test(a) && /didn't flag/.test(a), `activity-only row must not read as a bargain: ${a}`);
+  const richOnly = row({ signal: "UOA 3.0x", edge_pct: -20, theo: 1.6, mid: 2 });
+  check(!/insurance/.test(T.stepAnalogy(12, richOnly, data)), "activity-only rich edge must not read as overpaying");
+  const flagged = row({ signal: "Cheap vs ref IV (+20%)", edge_pct: 20, theo: 2.4, mid: 2 });
+  check(/buying a dollar for 83 cents/.test(T.stepAnalogy(12, flagged, data)), "flagged Cheap row keeps the bargain line");
+  check(!T.analogies(actOnly, T.ticket(actOnly, data), data).some(l => /dollar for/.test(l)), "card and worked example agree");
 }
 
 if (fails.length) {
