@@ -299,8 +299,8 @@
     that strike: it means "rich or cheap versus the options around it", not risk-free profit.</p>
 </main>
 <!-- Version tags: a new page must never run with cached older scripts (their safety gates differ). -->
-<script src="charts.js?v=14"></script>
-<script src="tickets.js?v=14"></script>
+<script src="charts.js?v=15"></script>
+<script src="tickets.js?v=15"></script>
 <script>
 // ---------- static text ----------
 const MODES = [
@@ -666,8 +666,9 @@ function renderSummary(t, s) {
     cards.push(["IV ÷ RV", f(s.iv_rv),
       !ScanTickets.marketRead(s, data).ok
         ? `Not compared now: ${ScanTickets.marketRead(s, data).why}.`
-      : s.iv_rv > 1 ? "Options are priced for more movement than has recently happened: option buyers pay up, and time decay tends to favour sellers."
-                  : "Options are priced for less movement than has recently happened: options look cheap versus recent moves, which favours buyers if that movement continues.",
+      : ScanTickets.ivrvClass(s.iv_rv) === "rich" ? "Options are priced for more movement than has recently happened: option buyers pay up, and time decay tends to favour sellers."
+      : ScanTickets.ivrvClass(s.iv_rv) === "cheap" ? "Options are priced for less movement than has recently happened: options look cheap versus recent moves, which favours buyers if that movement continues."
+      : "Options are priced for about the movement that has recently happened (within 10% either way): neither side has an edge from this comparison.",
       `ATM IV ÷ RV = ${f(s.atm_iv, 4)} ÷ ${f(s.rv20, 4)} = ${f(s.iv_rv)}`]);
   }
   $("sumTicker").textContent = t;
@@ -725,6 +726,19 @@ function showWorking(r) {
       ? `(Ask − Bid) ÷ Mid × 100\n= (${f(r.ask)} − ${f(r.bid)}) ÷ ${f(r.mid, 3)} × 100 = ${f(r.spread_pct, 1)}%`
       : crossedQ ? "Not available: a crossed quote has no meaningful spread." : "Not available (no two-sided quote).",
     "Roughly what you give up buying at the ask and later selling at the bid. Lower is cheaper to trade.");
+
+  // VIX options price off the expiry's VIX future. Without a parity-confirmed level for this expiry
+  // the model steps (and the decay chart) would rest on spot VIX, so only the quote steps are shown.
+  if (r.forward_priced === true && r.spot_source !== "parity") {
+    add("3. Model steps withheld", "Underlying used for pricing: the expiry's VIX future (not quoted here)\nSpot VIX is not a substitute: the future can sit far from it.",
+      "VIX options are valued against the VIX future for the same expiry. These quotes didn't confirm that level, so implied volatility, greeks, theoretical value, odds and decay aren't worked out here. At expiry the payoff is still max(settlement − strike, 0) for a call, max(strike − settlement, 0) for a put, × 100.");
+    $("workTitle").textContent = `How the numbers were worked out: ${data.ticker} ${r.expiry} $${f(K)} ${r.type}` + (r.contractSymbol ? ` (${contractLabel(r)})` : "");
+    $("workHint").textContent = "Quote figures only: the model steps need the matching VIX future's level, which these quotes didn't confirm.";
+    $("steps").innerHTML = steps.map(([t, c, p]) => `<div class="step"><h3>${esc(t)}</h3><div class="calc">${esc(c)}</div><p>${esc(p)}</p></div>`).join("");
+    $("contractCharts").textContent = "";
+    $("workBox").hidden = false;
+    return;
+  }
 
   // Same baseline as the ticket: American = exercise value now; European (index options) = the
   // exercise value at expiry discounted to today, which can be below "strike − spot".

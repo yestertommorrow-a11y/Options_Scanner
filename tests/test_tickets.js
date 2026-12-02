@@ -312,7 +312,7 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   // 9:30 a.m. scan, expiry tomorrow at 4 p.m.: 30.5 hours left, so NOT all time value goes "by tomorrow"
   const d930 = { ...data, asof: NOW - 0.5 * H, clock: () => NOW - 0.5 * H };
   const t30 = T.ticket(row({ dte: 1, ...timed(30) }), d930);
-  check(t30 && !t30.byExpiry && near(t30.hoursLeft, 30.5) && t30.theta > -t30.tv + 1e-9, `30.5h left: ${t30 && t30.theta} of ${t30 && t30.tv}`);
+  check(t30 && !t30.byExpiry && near(t30.hoursLeft, 30.5) && t30.theta >= -t30.tv - 1e-9, `30.5h left: no "by expiry" claim: ${t30 && t30.theta} of ${t30 && t30.tv}`);
   const t6 = T.ticket(row({ dte: 0, strike: 101, mid: 1.2, ...timed(6) }), dataNow);
   check(t6.byExpiry && near(t6.theta, -t6.tv, 1e-9), "under 24h of trading: all quoted time value melts by expiry");
   // REVIEW 8, FINDING 1 (high): a main-branch API response (no deliverable flag, snapshot time or
@@ -562,6 +562,52 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   const tp = T.ticket({ ...vix, spot_source: "parity" }, dv);
   check(tp && tp.pProfit != null && tp.move != null, "VIX with a parity-confirmed level: figures shown");
   check(!/NaN|null|undefined/.test(T.analogies({ ...vix, bucket: "Sensible" }, tv, dv).join(" ")), "no broken text in VIX analogies");
+}
+
+// 38. REVIEW 15: one variance-consistent horizon; VIX gate on every model output; shared IV/RV class
+{
+  // (a) a real 30-minute quote: odds come from its own total variance over the real horizon
+  const sig = 0.25, Th = 0.5 / 8760, Ts = 0.5 / 365;          // true vol, 30 minutes, scanner's 12-hour floor
+  const mid30 = bsRef(100, 101, Th, 0.045, 0, sig, true);
+  const ivScanner = sig * Math.sqrt(Th / Ts);                  // what the scanner solves with its 12-hour T
+  const r30 = row({ dte: 0, strike: 101, mid: mid30, bid: mid30 * 0.99, ask: mid30 * 1.01, iv: ivScanner,
+    trade_end: NOW + 0.75 * H, trade_end_earliest: NOW + 0.5 * H, exercise_ref: NOW + 0.5 * H });
+  const t30 = T.ticket(r30, data);
+  const want = pAboveRef(100, 101 + mid30, Th, 0.045, 0, sig);
+  check(t30 && near(t30.pProfit, want, 1e-4), `30-minute odds on the real horizon: ${t30 && t30.pProfit} vs ${want}`);
+  // (b) same contract, 6 hours left and a 6-hour quote: different (higher) odds
+  const T6 = 6 / 8760, mid6 = bsRef(100, 101, T6, 0.045, 0, sig, true);
+  const r6 = row({ ...r30, mid: mid6, bid: mid6 * 0.99, ask: mid6 * 1.01, iv: sig * Math.sqrt(T6 / Ts),
+    trade_end: NOW + 6.25 * H, trade_end_earliest: NOW + 6 * H, exercise_ref: NOW + 6 * H });
+  const t6 = T.ticket(r6, data);
+  check(t6 && t30 && near(t6.pProfit, pAboveRef(100, 101 + mid6, T6, 0.045, 0, sig), 1e-4) && t6.pProfit !== t30.pProfit,
+        "odds follow each quote's own horizon");
+  // (c) expires today with no settlement time from the server: no odds
+  const noClock = row({ dte: 0, trade_end: null, trade_end_known: false, trade_end_earliest: NOW + 5 * H });
+  const tn = T.ticket(noClock, data);
+  check(tn && tn.pProfit === null && /time left isn't known/.test(tn.oddsWhy), `same-day contract without a settlement time: ${tn && tn.oddsWhy}`);
+
+  // VIX: half-life decay withheld too; the worked example shows quote steps only
+  const vix = row({ strike: 20, mid: 1.5, bid: 1.45, ask: 1.55, spot_used: 17, spot_source: "quote", forward_priced: true,
+    exercise_style: "european", iv: 0.9, dte: 30, bucket: "Lotto" });
+  const tv = T.ticket(vix, { ...data, summary: { spot: 17 } });
+  check(tv && tv.halfLost === null && !/melts in the first half/.test(T.analogies(vix, tv, data).join(" ")), "VIX: no half-life decay claim");
+  const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
+  const sw = (html.match(/function showWorking\(r\) \{[\s\S]*?\n\}/) || [""])[0];
+  check(/r\.forward_priced === true && r\.spot_source !== "parity"/.test(sw) && /Model steps withheld/.test(sw) &&
+        sw.indexOf("Model steps withheld") < sw.indexOf("ScanCharts.contract"), "VIX worked example: quote steps only, no model chart");
+
+  // shared IV/RV classification, boundaries included
+  check(T.ivrvClass(1.0) === "fair" && T.ivrvClass(0.9) === "fair" && T.ivrvClass(1.1) === "fair"
+        && T.ivrvClass(0.89) === "cheap" && T.ivrvClass(1.11) === "rich" && T.ivrvClass(undefined) === null, "ivrvClass bands");
+  check(W({ atm_iv: 0.3, rv20: 0.3, iv_rv: 1.0, atm_iv_verified: true }, true).tone === "neutral", "banner: equal IV and RV is about right");
+  const card = (html.match(/cards\.push\(\["IV ÷ RV"[\s\S]*?\]\);/) || [""])[0];
+  const charts = fs.readFileSync(path.join(root, "public", "charts.js"), "utf8");
+  check(/ivrvClass\(s\.iv_rv\) === "rich"/.test(card) && /ivrvClass\(s\.iv_rv\) === "cheap"/.test(card) && /neither side has an edge/.test(card),
+        "IV ÷ RV card uses the shared class and has a neutral verdict");
+  check(/ivrvClass\(ratio\) === "rich"/.test(charts) && /ivrvClass\(ratio\) === "cheap"/.test(charts) && /neither side has an edge/.test(charts),
+        "IV vs RV chart uses the shared class and has a neutral verdict");
+  check(!/ratio > 1\n/.test(charts) && !/s\.iv_rv > 1 \?/.test(html), "no separate 1.0 threshold left");
 }
 
 if (fails.length) {

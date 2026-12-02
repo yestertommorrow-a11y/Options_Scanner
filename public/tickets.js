@@ -168,7 +168,6 @@
     const mid = row.mid, iv = row.iv, T = Math.max(row.dte, 0.5) / 365;
     if (!ticketStatus(row, d).ok || !fin(S)) return null;
     const be = isCall ? K + mid : K - mid;
-    const pUp = pAbove(S, be, T, r, q, iv);
     // Exercise-value baseline. American: what exercising now pays. European (index options, which
     // can't be exercised early): the exercise value at expiry discounted to the horizon's start, so a
     // deep put legitimately priced below "strike minus spot" still has time value. Unknown style:
@@ -183,18 +182,26 @@
     // contract expiring tomorrow has 30.5 hours, not 24); otherwise on the scanner's day count.
     const hl = hoursLeft(row, d);
     const Tm = hl != null ? Math.max(hl, 0) / 8760 : T;
+    // One horizon for odds AND decay: the real time from the snapshot to settlement when the API
+    // gives it, else the scanner's day count. The IV was solved over the scanner's T, so it is
+    // rescaled to keep the quote's total variance (iv² × T) on the real horizon: the quote implies
+    // that much movement whatever clock is used. (So the SAME mid at 6 hours or 30 minutes left
+    // implies the same odds; at 30 minutes a real quote would be far cheaper.)
+    const ivm = Tm > 1e-9 ? iv * Math.sqrt(T / Tm) : iv;
+    const sameDayUnknown = row.dte === 0 && hl == null;   // intraday horizon unknown: no odds
+    const pUp = Tm > 1e-9 ? pAbove(S, be, Tm, r, q, ivm) : (isCall ? (S > be ? 1 : 0) : (S >= be ? 1 : 0));
     // share of time value gone after half the remaining time, price and IV unchanged
-    const vNow = bs(S, K, Tm, r, q, iv, isCall);
+    const vNow = bs(S, K, Tm, r, q, ivm, isCall);
     // Melt = the drop in the option's PRICE (spot and IV held), as a share of its time value. For an
     // American option that equals the time-value drop; for a European one the discounted floor itself
     // moves with time, so only the price change is what the holder actually loses.
-    const tvNow = vNow - exVal(Tm), vHalf = bs(S, K, Tm / 2, r, q, iv, isCall);
+    const tvNow = vNow - exVal(Tm), vHalf = bs(S, K, Tm / 2, r, q, ivm, isCall);
     // Melt is measured on the QUOTED premium: the model says what share of its own time value goes
     // over the next calendar day (price and IV unchanged); that share is applied to the time value
     // in the quoted mid. Using the model's dollars directly broke when the model mark differs from
     // the quote (e.g. paired IV), and theta overstates the loss with about a day left. The result
     // can never exceed the time value you actually pay for.
-    const vTomorrow = Math.max(bs(S, K, Math.max(Tm - 1 / 365, 0), r, q, iv, isCall), exVal(Math.max(Tm - 1 / 365, 0)));
+    const vTomorrow = Math.max(bs(S, K, Math.max(Tm - 1 / 365, 0), r, q, ivm, isCall), exVal(Math.max(Tm - 1 / 365, 0)));
     // If trading ends within the next 24 hours, all quoted time value is gone by then, whatever the
     // model says. Only claimed when the cutoff is known, which is only for equity/ETF options: they
     // settle on that session's close, so the last trade and the payoff coincide. Index series (some
@@ -228,6 +235,7 @@
     // that decides the payoff is (by default) already in, and an index series with a day or less and
     // no known settlement time has no reliable horizon: the model odds are withheld in both cases.
     const oddsWhy = fwdUnverified ? "VIX options price off the expiry's VIX future, and these quotes didn't confirm that level"
+      : sameDayUnknown ? "it expires today and the server didn't say when it settles, so the time left isn't known"
       : pastRef ? "the expiry-day closing price that decides the payoff is already in"
       : horizonUnknown || (row.trade_end_known === false && row.dte <= 1)
       ? "its settlement time isn't known (some index series settle at the next morning's open)" : "";
@@ -244,7 +252,7 @@
       theta: dayChange,                     // $ per contract over the next day, <= 0, |.| <= time value; null = unknown
       thetaPct: dayChange == null ? null : dayChange / (mid * 100),    // share of the quoted premium
       tv: tv * 100, tvShare: Math.min(1, tv / mid),
-      halfLost: tvNow > 1e-6 ? Math.max(0, Math.min(1, (vNow - Math.max(vHalf, exVal(Tm / 2))) / tvNow)) : null,
+      halfLost: fwdUnverified ? null : tvNow > 1e-6 ? Math.max(0, Math.min(1, (vNow - Math.max(vHalf, exVal(Tm / 2))) / tvNow)) : null,
       toll: live && fin(row.ask) && fin(row.bid) ? (row.ask - row.bid) * 100 : null,
       tollPct: live && fin(row.spread_pct) ? row.spread_pct / 100 : null,
     };
@@ -408,6 +416,10 @@
     return { ok: true, why: "" };
   }
 
+  // One IV ÷ RV classification for the weather banner, the IV ÷ RV card and the IV vs RV chart:
+  // within 10% either way counts as "about right".
+  const ivrvClass = ratio => !fin(ratio) ? null : ratio > 1.1 ? "rich" : ratio < 0.9 ? "cheap" : "fair";
+
   function weather(s, analogyOn, d) {
     const w = weatherRead(s, analogyOn, d);
     if (w && marketRead(s, d).ok && fin(s.asof)) w.text += ` (From Yahoo's delayed quotes, retrieved ${etTime(s.asof)}.)`;
@@ -435,11 +447,12 @@
       text: analogyOn ? `Insurance is priced for ${pc(iv)} storms; there is no recent weather to compare with (the price has not moved).`
                       : `ATM IV ${pc(iv, 1)} · realised volatility unavailable`,
     };
-    if (!analogyOn) return { tone: ratio > 1.1 ? "warning" : ratio < 0.9 ? "success" : "neutral",
+    const cls = ivrvClass(ratio);
+    if (!analogyOn) return { tone: cls === "rich" ? "warning" : cls === "cheap" ? "success" : "neutral",
       text: `ATM IV ${pc(iv, 1)} vs 20-day realised ${pc(rv, 1)} · IV ÷ RV ${ratio.toFixed(2)}` };
-    if (ratio < 0.9) return { tone: "success",
+    if (cls === "cheap") return { tone: "success",
       text: `Insurance is priced for ${pc(iv)} storms, but the weather has been ${pc(rv)}: umbrellas look cheap next to recent rain. That compares with the past; it doesn't forecast the next storm.` };
-    if (ratio > 1.1) return { tone: "warning",
+    if (cls === "rich") return { tone: "warning",
       text: `Insurance is priced for ${pc(iv)} storms while the weather has been ${pc(rv)}: umbrellas cost more than recent rain would suggest. That compares with the past; it doesn't forecast calm or storms.` };
     return { tone: "neutral", text: `Insurance is priced for ${pc(iv)} storms and the weather has been ${pc(rv)}: umbrellas are priced about right.` };
   }
@@ -517,5 +530,5 @@
     }
   }
 
-  window.ScanTickets = { render, nextCutoff, now: nowMs, summaryCurrent, marketRead, weather, presetText, sameSettings, appliedText, stepAnalogy, PRESETS, APPLIES, ticket, ticketStatus, chips, analogies };
+  window.ScanTickets = { render, nextCutoff, now: nowMs, summaryCurrent, marketRead, ivrvClass, weather, presetText, sameSettings, appliedText, stepAnalogy, PRESETS, APPLIES, ticket, ticketStatus, chips, analogies };
 })();

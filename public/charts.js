@@ -378,9 +378,11 @@
           ? `Options are priced for ${pc(s.atm_iv)} a year of movement and the stock has moved ${pc(s.rv20)}. Not compared now: ${read.why}.`
           : ratio == null
           ? `Options are priced for ${pc(s.atm_iv)} a year of movement, but the stock's closing price has not changed over the last 20 days, so realised volatility is 0 and the IV ÷ RV ratio is undefined.`
-          : ratio > 1
+          : ScanTickets.ivrvClass(ratio) === "rich"
           ? `Options are priced for ${pc(s.atm_iv)} a year of movement, but the stock has actually moved ${pc(s.rv20)}. Buyers are paying for more movement than recently seen; if calm continues, time decay works for option sellers.`
-          : `Options are priced for ${pc(s.atm_iv)} a year of movement, less than the ${pc(s.rv20)} the stock has actually moved lately. Options look cheap versus recent movement; if that movement continues, buyers can outrun time decay.`,
+          : ScanTickets.ivrvClass(ratio) === "cheap"
+          ? `Options are priced for ${pc(s.atm_iv)} a year of movement, less than the ${pc(s.rv20)} the stock has actually moved lately. Options look cheap versus recent movement; if that movement continues, buyers can outrun time decay.`
+          : `Options are priced for ${pc(s.atm_iv)} a year of movement and the stock has actually moved ${pc(s.rv20)}: about the same (within 10% either way), so neither side has an edge from this comparison.`,
       }));
     }
 
