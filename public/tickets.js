@@ -57,7 +57,9 @@
   function premiumBoundsReason(row, S) {
     const K = row.strike, mid = row.mid, isCall = row.type === "call";
     if (!(fin(S) && S > 0 && fin(K) && fin(mid))) return "";
-    const tol = Math.max(0.05, 0.005 * S);
+    // One or two quote ticks of slack only: a spot-scaled allowance let a whole quote sit below
+    // intrinsic value (e.g. a $595 call quoted $2.00/$2.20 with the stock at $600).
+    const tol = 0.02;
     const cap = isCall ? S : K, intr = Math.max(isCall ? S - K : K - S, 0);
     if (mid > cap + tol)
       return `The quoted price (${usd(mid, 2)}) is more than the ${isCall ? "stock itself costs" : "strike pays out"} (${usd(cap, 2)}), which no option can be worth: almost certainly a data error.`;
@@ -102,14 +104,20 @@
     // the quote (e.g. paired IV), and theta overstates the loss with about a day left. The result
     // can never exceed the time value you actually pay for.
     const tvTomorrow = bs(S, K, Math.max(T - 1 / 365, 0), r, q, iv, isCall) - intr;
-    const meltShare = tvNow > 1e-9 ? Math.max(0, Math.min(1, (tvNow - Math.max(tvTomorrow, 0)) / tvNow)) : 0;
-    const dayChange = -meltShare * tv * 100;
+    // If the one-day horizon reaches expiry, all quoted time value is gone by then, whatever the
+    // model says. Before that, a model mark at or below intrinsic (European value of an American
+    // option, or a paired IV that doesn't fit this quote) gives no usable share: melt is unknown.
+    const atExpiry = row.dte <= 1;
+    const meltShare = atExpiry ? 1
+      : tvNow > 1e-9 ? Math.max(0, Math.min(1, (tvNow - Math.max(tvTomorrow, 0)) / tvNow))
+      : tv > 0.005 ? null : 0;
+    const dayChange = meltShare == null ? null : -meltShare * tv * 100;
     return {
       S, K, isCall, mid, T, days: Math.max(row.dte, 0),
       cost: mid * 100, maxLoss: mid * 100, be, move: be / S - 1,
       pProfit: isCall ? pUp : (be > 0 ? 1 - pUp : 0),
-      theta: dayChange,                     // $ per contract over the next day, <= 0, |.| <= time value
-      thetaPct: dayChange / (mid * 100),    // share of the quoted premium
+      theta: dayChange,                     // $ per contract over the next day, <= 0, |.| <= time value; null = unknown
+      thetaPct: dayChange == null ? null : dayChange / (mid * 100),    // share of the quoted premium
       tv: tv * 100, tvShare: Math.min(1, tv / mid),
       halfLost: tvNow > 1e-6 ? Math.max(0, Math.min(1, (tvNow - tvHalf) / tvNow)) : null,
       toll: live && fin(row.ask) && fin(row.bid) ? (row.ask - row.bid) * 100 : null,
@@ -224,6 +232,7 @@
       const top = el("div", "t-row", melt);
       el("span", "", top, t.days <= 1 ? "Melt by tomorrow (time decay)" : "Daily melt (time decay)");
       el("span", "", top, t.tv < 0.5 ? "no time value left to melt"
+        : t.theta == null ? "can't be estimated: the model values it at or below exercise value"
         : t.theta < -0.5 ? `${meltWords(t)} · ${pc(-t.thetaPct, 0)} of price` : "under $1 a day");
       const bar = el("div", "t-bar", melt);
       const fill = el("div", "t-fill" + (row.bucket === "Lotto" ? " hot" : ""), bar);
@@ -244,6 +253,11 @@
     if (s.atm_iv == null) return null;
     const iv = s.atm_iv, rv = s.rv20, ratio = s.iv_rv;
     // No cheap/expensive read unless the ATM IV came from live quotes (older servers send no flag).
+    if (s.atm_iv_verified !== true && s.spot_source === "quote") return {
+      tone: "neutral",
+      text: analogyOn ? `The insurance price (${pc(iv)}) was worked out against a stock price the options didn't confirm, so it isn't compared with the recent weather.`
+                      : `ATM IV ${pc(iv, 1)} was solved against an unconfirmed stock price (parity failed), so no IV vs realised comparison is drawn.`,
+    };
     if (s.atm_iv_verified !== true) return {
       tone: "neutral",
       text: analogyOn ? `The insurance price (${pc(iv)}) comes from Yahoo's estimate, not live quotes, so it isn't compared with the recent weather.`
@@ -308,8 +322,9 @@
       case 3: return `Analogy: time value is an ice cube. Intrinsic value is the part that doesn't melt; the ${usd(t.tv)} of time value melts to zero by expiry.`;
       case 7: return `Analogy: delta is how tightly you're roped to the stock. At ${Math.abs(row.delta).toFixed(2)} you move about ${Math.round(Math.abs(row.delta) * 100)} cents for every $1 it moves.`;
       case 8: return t.tv < 0.5 ? "Analogy: there is almost no ice left to melt: the price is nearly all intrinsic value."
+        : t.theta == null ? `Analogy: rent on a bet, but the meter can't be read here: the model values this option at or below its exercise value, so it can't say how fast the ${usd(t.tv)} of time value melts.`
         : `Analogy: rent on a bet. Holding it one more day costs about ${usd(-t.theta)} per contract of the ${usd(t.tv)} time value you paid, if nothing else changes` +
-          (t.days <= 1 ? " (with a day left, that's most or all of it)." : ".");
+          (t.days <= 1 ? " (it expires by then, so that's all of it)." : ".");
       case 12: {
         if (!(fin(row.edge_pct) && row.theo > 0)) return "";
         const cents = Math.round(row.mid / row.theo * 100);

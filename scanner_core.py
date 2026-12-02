@@ -586,7 +586,9 @@ def summarize(chain: pd.DataFrame, spot: float, closes: pd.Series | None = None)
     at = e[e["strike"] == atm_strike]
     out["atm_iv_verified"] = bool(
         len(at) and "iv_source" in at and "quote" in at
-        and at["iv_source"].isin(["mid", "pair"]).all() and (at["quote"] == "live").all())
+        and at["iv_source"].isin(["mid", "pair"]).all() and (at["quote"] == "live").all()
+        # IV solved against Yahoo's possibly stale stock price is not verified either
+        and out.get("spot_source") == "parity")
     out["exp_move"] = spot * atm_iv * math.sqrt(max(pick, 0.5) / 365.0)
 
     puts, calls = e[e["type"] == "put"], e[e["type"] == "call"]

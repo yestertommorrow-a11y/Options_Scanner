@@ -156,7 +156,7 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
 // 10. worked-example analogies
 {
   check(/about a dollar for a dollar/.test(T.stepAnalogy(12, row({ edge_pct: 1, theo: 2.02 }), data)), "small edge reads as fair");
-  check(/most or all of it/.test(T.stepAnalogy(8, row({ dte: 1, strike: 101, mid: 1.2 }), data)), "1-day rent wording");
+  check(/so that's all of it/.test(T.stepAnalogy(8, row({ dte: 1, strike: 101, mid: 1.2 }), data)), "1-day rent wording");
   check(T.stepAnalogy(5, row({}), data) === "", "steps without an analogy return empty");
 }
 // 11. Balanced preset equals the page's default inputs (so the default view is "Balanced")
@@ -217,6 +217,35 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   const flagged = row({ signal: "Cheap vs ref IV (+20%)", edge_pct: 20, theo: 2.4, mid: 2 });
   check(/buying a dollar for 83 cents/.test(T.stepAnalogy(12, flagged, data)), "flagged Cheap row keeps the bargain line");
   check(!T.analogies(actOnly, T.ticket(actOnly, data), data).some(l => /dollar for/.test(l)), "card and worked example agree");
+}
+
+// 16. REVIEW 3, FINDING 1 (high): a whole quote below intrinsic is never a ticket
+{
+  const d600 = { ...data, summary: { spot: 600 } };
+  const below = row({ iv_source: "pair", spot_used: 600, strike: 595, mid: 2.1, bid: 2.0, ask: 2.2, delta: 0.9 });
+  const st = T.ticketStatus(below, d600);
+  check(!st.ok && /below the \$5\.00/.test(st.reason) && T.ticket(below, d600) === null, `quote under intrinsic: ${JSON.stringify(st)}`);
+  const tick = row({ iv_source: "pair", spot_used: 600, strike: 595, mid: 4.99, bid: 4.9, ask: 5.08, delta: 0.9 });
+  check(T.ticketStatus(tick, d600).ok, "a mid one cent under intrinsic is within a tick and still usable");
+}
+// 17. REVIEW 3, FINDING 2: weather stays neutral when the stock price wasn't confirmed
+{
+  const w = T.weather({ atm_iv: 0.39, rv20: 0.2, iv_rv: 1.95, atm_iv_verified: false, spot_source: "quote" }, true);
+  check(w.tone === "neutral" && /didn't confirm/.test(w.text) && !/cost more|cheap/.test(w.text), `stale spot weather: ${w.text}`);
+  check(/unconfirmed stock price/.test(T.weather({ atm_iv: 0.39, rv20: 0.2, iv_rv: 1.95, atm_iv_verified: false, spot_source: "quote" }, false).text), "plain stale-spot text");
+}
+// 18. REVIEW 3, FINDING 3: melt through expiry is the whole quoted time value; unknown when the model can't split it
+{
+  const d600 = { ...data, summary: { spot: 600 } };
+  const put1 = row({ type: "put", iv_source: "pair", spot_used: 600, strike: 610, mid: 10.15, bid: 10.05, ask: 10.25, iv: 0.149, dte: 1, delta: -0.9, bucket: "Deep ITM" });
+  const t1 = T.ticket(put1, d600);
+  check(t1 && near(t1.tv, 15, 1e-6) && near(t1.theta, -15, 1e-6), `1-day put loses all $15 of time value, got ${t1 && t1.theta}`);
+  check(/\$15 per contract of the \$15 time value/.test(T.stepAnalogy(8, put1, d600)), "step 8 states the full loss at expiry");
+  const put5 = row({ type: "put", iv_source: "pair", spot_used: 600, strike: 700, mid: 101, bid: 100.8, ask: 101.2, iv: 0.05, dte: 30, delta: -1, bucket: "Deep ITM" });  // European value ~ $97 < $100 intrinsic
+  const t5 = T.ticket(put5, d600);
+  check(t5 && t5.theta === null && t5.thetaPct === null, `model at/below intrinsic before expiry -> melt unknown, got ${t5 && t5.theta}`);
+  check(/can't be read/.test(T.stepAnalogy(8, put5, d600)), "step 8 says melt is unknown");
+  check(!T.analogies(put5, t5, d600).some(l => /NaN|null/.test(l)), "no NaN/null text when melt is unknown");
 }
 
 if (fails.length) {
