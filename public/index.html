@@ -505,11 +505,13 @@ function pickRow(r) {
 let cutoffTimer = null;
 function renderTickets() {
   clearTimeout(cutoffTimer);
-  if (!data || !rows.length) { $("ticketBox").hidden = true; return; }
-  // When a listed contract stops trading while the page is open, redraw so its figures are withheld.
-  const next = ScanTickets.nextCutoff(rows, data);
+  if (!data) { $("ticketBox").hidden = true; return; }
+  // Armed whenever scan data exists, even with no matching contracts: a listed contract's cutoff,
+  // its quotes' freshness deadline, or the market read's own deadline (data.summary.valid_until).
   // Delay measured on the same server-anchored, monotonic clock the eligibility checks use.
+  const next = ScanTickets.nextCutoff(rows, data);
   if (next != null) cutoffTimer = setTimeout(refreshTimed, Math.min(Math.max(next - ScanTickets.now(data), 0) + 1000, 2 ** 31 - 1));
+  if (!rows.length) { $("ticketBox").hidden = true; return; }
   const shown = ScanTickets.render($("tickets"), data, rows, { limit: ticketLimit, selected, onPick: pickRow });
   $("ticketBox").hidden = shown === 0;
   const more = rows.length > shown && shown >= ticketLimit;
@@ -677,9 +679,12 @@ function renderSummary(t, s) {
 // ---------- per-contract working ----------
 function showWorking(r) {
   // Adjusted or unverified series: no standard-contract formulas (100 shares, strike ± premium).
-  if (r.deliverable_ok === false) {
+  // Requires an explicit true: an older server sends no flag and may include adjusted contracts.
+  if (r.deliverable_ok !== true) {
     $("workTitle").textContent = `No worked example: ${data.ticker} ${r.expiry} $${f(r.strike)} ${r.type}`;
-    $("workHint").textContent = "This looks like an adjusted or non-standard contract: it may not deliver 100 shares, so the usual payoff, break-even and model formulas don't apply to it.";
+    $("workHint").textContent = r.deliverable_ok === false
+      ? "This looks like an adjusted or non-standard contract: it may not deliver 100 shares, so the usual payoff, break-even and model formulas don't apply to it."
+      : "The server didn't confirm this is a standard 100-share contract, so the usual payoff, break-even and model formulas aren't shown for it.";
     $("contractCharts").textContent = "";
     $("steps").innerHTML = "";
     $("workBox").hidden = false;
@@ -707,9 +712,17 @@ function showWorking(r) {
       : crossedQ ? "Not available: a crossed quote has no meaningful spread." : "Not available (no two-sided quote).",
     "Roughly what you give up buying at the ask and later selling at the bid. Lower is cheaper to trade.");
 
-  const intr = Math.max(isCall ? S - K : K - S, 0);
+  // Same baseline as the ticket: American = exercise value now; European (index options) = the
+  // exercise value at expiry discounted to today, which can be below "strike − spot".
+  const euro = r.exercise_style !== "american";
+  const intr = euro ? Math.max(isCall ? S * dq - K * dr : K * dr - S * dq, 0) : Math.max(isCall ? S - K : K - S, 0);
   const tv = r.mid - intr;
-  add("3. Intrinsic vs time value", `Intrinsic = max(${isCall ? "Spot − Strike" : "Strike − Spot"}, 0)\n= max(${isCall ? `${f(S)} − ${f(K)}` : `${f(K)} − ${f(S)}`}, 0) = ${f(intr)}\nTime value = Mid − Intrinsic = ${f(r.mid, 3)} − ${f(intr)} = ${f(tv, 3)}`,
+  add("3. Intrinsic vs time value", (euro
+      ? `European option (exercise only at expiry), so the baseline is the exercise value discounted to today:\n` +
+        `Baseline = max(${isCall ? "Spot × e^(−qT) − Strike × e^(−rT)" : "Strike × e^(−rT) − Spot × e^(−qT)"}, 0)\n` +
+        `= max(${isCall ? `${f(S)} × ${f(dq, 4)} − ${f(K)} × ${f(dr, 4)}` : `${f(K)} × ${f(dr, 4)} − ${f(S)} × ${f(dq, 4)}`}, 0) = ${f(intr, 3)} per share`
+      : `Intrinsic = max(${isCall ? "Spot − Strike" : "Strike − Spot"}, 0)\n= max(${isCall ? `${f(S)} − ${f(K)}` : `${f(K)} − ${f(S)}`}, 0) = ${f(intr)} per share`) +
+      `\nTime value = Mid − ${euro ? "Baseline" : "Intrinsic"} = ${f(r.mid, 3)} − ${f(intr, euro ? 3 : 2)} = ${f(tv, 3)} per share ($${f(tv * 100)} per contract)`,
     tv > 0 ? `${f(tv / r.mid * 100, 0)}% of this price is time value. That part shrinks to zero by expiry; theta (step 8) is its daily rate of change.`
            : "This price has no time value left above intrinsic value (an in-the-money price can even sit slightly below it), so there is little or nothing to decay.");
 

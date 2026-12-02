@@ -388,8 +388,8 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
 // 25. REVIEW 7, FINDING 2 (high): the worked example refuses adjusted / unverified series
 {
   const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
-  const sw = (html.match(/function showWorking\(r\) \{[\s\S]{0,700}/) || [""])[0];
-  check(/if \(r\.deliverable_ok === false\)/.test(sw) && /return;/.test(sw) && sw.indexOf("deliverable_ok") < sw.indexOf("const S ="),
+  const sw = (html.match(/function showWorking\(r\) \{[\s\S]{0,1500}/) || [""])[0];
+  check(/if \(r\.deliverable_ok !== true\)/.test(sw) && /return;/.test(sw) && sw.indexOf("deliverable_ok") > -1 && sw.indexOf("deliverable_ok") < sw.indexOf("const S ="),
         "showWorking checks the deliverable before any standard-contract formula");
 }
 
@@ -499,6 +499,26 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   check(/renderSummary\(/.test(fn), "timer redraws the summary (weather and IV ÷ RV card)");
   const card = (html.match(/cards\.push\(\["IV ÷ RV"[\s\S]*?\]\);/) || [""])[0];
   check(/summaryCurrent\(s, data\)/.test(card) && card.indexOf("summaryCurrent") < card.indexOf("favours buyers"), "IV ÷ RV verdict gated on freshness");
+}
+
+// 35. REVIEW 12: zero-match timer, unverified worked example, European step 3
+{
+  const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
+  const rt = (html.match(/function renderTickets\(\) \{[\s\S]*?\n\}/) || [""])[0];
+  check(rt.indexOf("setTimeout(refreshTimed") > -1 && rt.indexOf("setTimeout(refreshTimed") < rt.indexOf("if (!rows.length)"),
+        "the timer is armed before the zero-match early return");
+  check(T.nextCutoff([], { ...data, summary: { valid_until: NOW + 5 * 60000 } }) === NOW + 5 * 60000, "zero rows: the market read's deadline still schedules a redraw");
+  const sw = (html.match(/function showWorking\(r\) \{[\s\S]*?\n\}/) || [""])[0];
+  check(/didn't confirm this is a standard 100-share contract/.test(sw), "missing deliverable flag: unverified-contract message");
+  check(/const euro = r\.exercise_style !== "american"/.test(sw) && /K \* dr - S \* dq/.test(sw) && /per contract\)/.test(sw),
+        "step 3 uses the discounted European baseline and states its units");
+  // the ticket's time value uses the same discounted baseline as step 3
+  const d6k = { ...data, r: 0.045, q: 0, summary: { spot: 6000 } };
+  const eu = row({ type: "put", strike: 6100, spot_used: 6000, mid: 99.85, bid: 99.6, ask: 100.1, dte: 0, iv: 0.15, iv_source: "pair",
+    delta: -0.95, exercise_style: "european", trade_end: NOW + 6.25 * H, trade_end_earliest: NOW + 6 * H, exercise_ref: NOW + 6 * H });
+  const Ty = 0.5 / 365, base = 6100 * Math.exp(-0.045 * Ty) - 6000;
+  const t = T.ticket(eu, d6k);
+  check(t && near(t.tv, Math.max(99.85 - base, 0) * 100, 1e-6), `ticket time value ${t && t.tv} = (mid - discounted baseline) x 100`);
 }
 
 if (fails.length) {
