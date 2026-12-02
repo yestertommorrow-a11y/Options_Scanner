@@ -91,9 +91,20 @@ def run():
         check(isinstance(b.get("asof"), int) and all(isinstance(r.get("trade_end"), int) and r.get("trade_end_known") is True
               for r in b["rows"]), "scan time and per-contract trading cutoff are sent")
         ny = lambda t: int(pd.Timestamp(t, tz="America/New_York").timestamp() * 1000)
+        check(isinstance(b.get("served_at"), int) and b["served_at"] >= b["asof"], "response time sent, not before the snapshot")
         check(main.trade_end("SPY", "2026-12-04") == (ny("2026-12-04 16:00"), True), "equity cutoff is 4 p.m. ET on expiry")
-        check(main.trade_end("^SPX", "2026-12-07") == (ny("2026-12-04 16:00"), False),
-              "index cutoff is the business day before, flagged unknown")
+        # index series from the contract symbol: AM-settled monthly vs PM-settled weekly / XSP
+        check(main.trade_end("^SPX", "2026-12-18", "SPX261218C05000000") == (ny("2026-12-17 16:00"), True),
+              "AM-settled SPX: last trading the business day before")
+        check(main.trade_end("^SPX", "2026-12-07", "SPX261207C05000000") == (ny("2026-12-04 16:00"), True),
+              "AM-settled Monday expiry: previous Friday")
+        check(main.trade_end("^SPX", "2026-12-02", "SPXW261202C05000000") == (ny("2026-12-02 16:00"), True),
+              "PM-settled SPXW trades until 4 p.m. on expiry day")
+        check(main.trade_end("^XSP", "2026-12-02", "XSP261202P00500000") == (ny("2026-12-02 16:00"), True),
+              "XSP trades until 4 p.m. on expiry day")
+        check(main.trade_end("^SPX", "2026-12-02", None) == (None, False)
+              and main.trade_end("^SPX", "2026-12-02", "ZZZ261202C05000000") == (None, False),
+              "unresolved index series: no cutoff claimed")
         check(crossed is not None, "crossed contract still listed in chart data")
         st, b = get(ticker="  test ", mode="Delta Bucket", min_price=0)
         check(st == 200 and b["ticker"] == "TEST" and len(b["rows"]) == 3 and b["cached"], "normalised ticker hits the cache")

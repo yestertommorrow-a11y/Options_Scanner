@@ -34,7 +34,7 @@ const data = { ticker: "TEST", r: 0.045, q: 0.0, summary: { spot: 100 } };
 const NOW = Date.UTC(2026, 11, 1, 15, 0);           // scan time: Tue 1 Dec 2026, 10:00 a.m. ET
 const H = 3.6e6;                                      // one hour in ms
 const timed = (hours, known = true) => ({ trade_end: NOW + hours * H, trade_end_known: known });
-const dataNow = { ...data, asof: NOW };
+const dataNow = { ...data, asof: NOW, clock: () => NOW };   // clock pinned: real time is past these cutoffs
 const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, dte: 30, spot_used: 100, spot_source: "parity",
   bid: 1.95, ask: 2.05, last: 2, quote: "live", iv_source: "mid", spread_pct: 5, signal: "UOA 2.0x", bucket: "Sensible",
   delta: 0.3, edge_pct: null, theo: null }, o);
@@ -240,7 +240,7 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
 }
 // 18. REVIEW 3, FINDING 3: melt through expiry is the whole quoted time value; unknown when the model can't split it
 {
-  const d600 = { ...data, asof: NOW, summary: { spot: 600 } };
+  const d600 = { ...data, asof: NOW, clock: () => NOW, summary: { spot: 600 } };
   const put1 = row({ type: "put", iv_source: "pair", spot_used: 600, strike: 610, mid: 10.15, bid: 10.05, ask: 10.25, iv: 0.149, dte: 0, delta: -0.9, bucket: "Deep ITM", ...timed(6) });
   const t1 = T.ticket(put1, d600);
   check(t1 && near(t1.tv, 15, 1e-6) && near(t1.theta, -15, 1e-6), `1-day put loses all $15 of time value, got ${t1 && t1.theta}`);
@@ -256,11 +256,30 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
 {
   const ended = row({ dte: 0, ...timed(-1) });
   const st = T.ticketStatus(ended, dataNow);
-  check(!st.ok && /Trading had ended/.test(st.reason) && /was Tue, Dec 1/.test(st.reason) && T.ticket(ended, dataNow) === null,
+  check(!st.ok && /Trading in this contract ended Tue, Dec 1/.test(st.reason) && T.ticket(ended, dataNow) === null,
         `quotes after the cutoff: ${JSON.stringify(st)}`);
-  check(/may have been/.test(T.ticketStatus(row({ dte: 1, ...timed(-1, false) }), dataNow).reason), "index cutoff is stated as uncertain");
+  // REVIEW 5, FINDING 1: eligibility is judged NOW, not at the snapshot time
+  const atClose = row({ dte: 0, ...timed(1) });                     // cutoff 11:00 a.m.
+  const cachedAfter = { ...data, asof: NOW, clock: () => NOW + 2 * H }; // 10:00 snapshot shown at 12:00
+  check(!T.ticketStatus(atClose, cachedAfter).ok && T.ticket(atClose, cachedAfter) === null, "cached snapshot served after the cutoff: no ticket");
+  check(!T.ticketStatus(atClose, { ...data, asof: NOW, served_at: NOW + 2 * H, clock: () => NOW }).ok,
+        "a client clock behind the server's response time still sees the cutoff");
+  let clockNow = NOW;
+  const openPage = { ...data, asof: NOW, clock: () => clockNow };
+  check(T.ticketStatus(atClose, openPage).ok, "before the cutoff: ticket shown");
+  check(T.nextCutoff([atClose, row({ ...timed(5) }), row({})], openPage) === NOW + H, "next cutoff to redraw at");
+  clockNow = NOW + H;
+  check(!T.ticketStatus(atClose, openPage).ok && T.nextCutoff([atClose], openPage) === null, "page left open across the cutoff: figures withdrawn");
+  const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
+  check(/nextCutoff\(rows, data\)[\s\S]{0,120}setTimeout\(renderTickets/.test(html), "page schedules a redraw at the next cutoff");
+  // REVIEW 5, FINDING 2: an unresolved index series is not suppressed; it says the cutoff is unknown
+  const unknown = row({ dte: 0, trade_end: null, trade_end_known: false });
+  const tu = T.ticket(unknown, dataNow);
+  check(T.ticketStatus(unknown, dataNow).ok && tu && !tu.byExpiry && tu.hoursLeft === null, "unknown cutoff: ticket shown, no expiry claim");
+  check(T.chips(unknown).some(c => c.text === "Cutoff unknown"), "unknown cutoff chip");
+  check(!T.chips(row({ ...timed(5) })).some(c => c.text === "Cutoff unknown"), "no chip when the cutoff is known");
   // 9:30 a.m. scan, expiry tomorrow at 4 p.m.: 30.5 hours left, so NOT all time value goes "by tomorrow"
-  const d930 = { ...data, asof: NOW - 0.5 * H };
+  const d930 = { ...data, asof: NOW - 0.5 * H, clock: () => NOW - 0.5 * H };
   const t30 = T.ticket(row({ dte: 1, ...timed(30) }), d930);
   check(t30 && !t30.byExpiry && near(t30.hoursLeft, 30.5) && t30.theta > -t30.tv + 1e-9, `30.5h left: ${t30 && t30.theta} of ${t30 && t30.tv}`);
   const t6 = T.ticket(row({ dte: 0, strike: 101, mid: 1.2, ...timed(6) }), dataNow);

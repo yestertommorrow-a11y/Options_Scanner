@@ -500,8 +500,13 @@ function pickRow(r) {
   showWorking(r);
   $("workBox").scrollIntoView({ behavior: "smooth", block: "start" });
 }
+let cutoffTimer = null;
 function renderTickets() {
+  clearTimeout(cutoffTimer);
   if (!data || !rows.length) { $("ticketBox").hidden = true; return; }
+  // When a listed contract stops trading while the page is open, redraw so its figures are withheld.
+  const next = ScanTickets.nextCutoff(rows, data);
+  if (next != null) cutoffTimer = setTimeout(renderTickets, Math.min(next - Date.now() + 1000, 2 ** 31 - 1));
   const shown = ScanTickets.render($("tickets"), data, rows, { limit: ticketLimit, selected, onPick: pickRow });
   $("ticketBox").hidden = shown === 0;
   const more = rows.length > shown && shown >= ticketLimit;

@@ -40,9 +40,24 @@
   const meltWords = t => `${usd(Math.abs(t.theta))} ${t.byExpiry ? "by expiry" : "a day"}`;
   // Hours from when the quotes were fetched (d.asof) to the contract's last trading moment
   // (row.trade_end, from the API). null when either is missing: no precise timing is claimed then.
+  // Earliest cutoff still ahead among these rows (epoch ms), so the page can re-render then.
+  function nextCutoff(rows, d) {
+    const now = nowMs(d);
+    let best = null;
+    for (const r of rows) if (fin(r.trade_end) && r.trade_end > now && (best == null || r.trade_end < best)) best = r.trade_end;
+    return best;
+  }
   function hoursLeft(row, d) {
     return fin(row.trade_end) && d && fin(d.asof) ? (row.trade_end - d.asof) / 3.6e6 : null;
   }
+  // Is it past the contract's cutoff NOW? Judged against the current time (never earlier than the
+  // response time), not the quote snapshot: a cached 3:59 p.m. snapshot served at 4:01 p.m. is
+  // already untradable, and an open page crosses the cutoff with no new response. d.clock is a
+  // test hook.
+  const nowMs = d => {
+    const c = d && typeof d.clock === "function" ? d.clock() : Date.now();
+    return Math.max(c, d && fin(d.served_at) ? d.served_at : -Infinity);
+  };
   const etTime = ms => new Date(ms).toLocaleString("en-US", { timeZone: "America/New_York", weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) + " ET";
   function el(tag, cls, parent, text) {
     const e = document.createElement(tag);
@@ -76,9 +91,8 @@
 
   function ticketStatus(row, d) {
     const live = row.quote ? row.quote === "live" : (row.bid > 0 && row.ask > 0 && row.ask >= row.bid);
-    const hl = hoursLeft(row, d);
-    if (hl != null && hl <= 0)
-      return { ok: false, reason: `Trading had ended when these quotes were fetched (last trading ${row.trade_end_known === false ? "may have been" : "was"} ${etTime(row.trade_end)}), so the quote can't be dealt.` };
+    if (fin(row.trade_end) && nowMs(d) >= row.trade_end)
+      return { ok: false, reason: `Trading in this contract ended ${etTime(row.trade_end)}, so the quote can't be dealt any more.` };
     if (row.quote === "crossed" || row.iv_source === "crossed")
       return { ok: false, reason: "Crossed quote (bid above ask), so there is no tradable price." };
     if (row.iv_source === "rejected")
@@ -153,6 +167,9 @@
     const out = [];
     const sig = String(row.signal || "");
     let m;
+    if (row.trade_end_known === false)
+      out.push({ text: "Cutoff unknown", tone: "neutral", icon: "clock",
+                 title: "This index series' last trading time could not be identified, so no expiry timing is claimed." });
     if ((m = sig.match(/UOA ([\d.]+)x/))) out.push({ text: `Unusual activity ${m[1]}×`, tone: "warning", icon: "footprints" });
     if ((m = sig.match(/Cheap vs ref IV \(\+(\d+)%\)/))) out.push({ text: `Cheap vs neighbours +${m[1]}%`, tone: "success", icon: "tag" });
     if ((m = sig.match(/Rich vs ref IV \(-(\d+)%\)/))) out.push({ text: `Rich vs neighbours −${m[1]}%`, tone: "danger", icon: "flame" });
@@ -363,5 +380,5 @@
     }
   }
 
-  window.ScanTickets = { render, weather, presetText, sameSettings, appliedText, stepAnalogy, PRESETS, APPLIES, ticket, ticketStatus, chips, analogies };
+  window.ScanTickets = { render, nextCutoff, weather, presetText, sameSettings, appliedText, stepAnalogy, PRESETS, APPLIES, ticket, ticketStatus, chips, analogies };
 })();

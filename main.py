@@ -10,6 +10,7 @@ Local run:  uvicorn main:app --reload   then open http://127.0.0.1:8000
 from __future__ import annotations
 
 import math
+import re
 import time
 from pathlib import Path
 
@@ -30,7 +31,7 @@ _cache: dict = {}
 
 COLUMNS = ["type", "expiry", "dte", "strike", "bid", "ask", "last", "mid", "volume", "oi",
            "vol_oi", "iv", "iv_yahoo", "iv_source", "quote", "otm", "spot_used", "spot_source", "moneyness", "ref_method", "ref_supported", "edge_note", "delta", "gamma", "theta", "vega", "ref_iv", "theo", "edge_pct",
-           "spread_pct", "bucket", "signal"]
+           "spread_pct", "bucket", "signal", "contractSymbol"]
 
 
 def _clean(v):
@@ -56,23 +57,36 @@ def _get_chain(ticker: str, min_dte: int, max_dte: int):
     return data, False, now
 
 
-# Cash-settled index options: monthly (AM-settled) series stop trading the business day BEFORE the
-# listed expiry, and Yahoo doesn't say which series a contract belongs to.
+# Index options: the series (read from the contract symbol's root) decides the last trading day.
+# AM-settled series stop trading the business day BEFORE the listed expiry; PM-settled ones trade
+# until 4 p.m. ET on it. A series not listed here is unresolved: no cutoff is claimed.
 INDEX_ROOTS = {"SPX", "NDX", "RUT", "VIX", "XSP", "DJX", "OEX", "XND", "MRUT", "XEO"}
+AM_SETTLED = {"SPX", "NDX", "RUT", "VIX", "VIXW", "DJX"}
+PM_SETTLED = {"SPXW", "NDXP", "RUTW", "XSP", "MRUT", "XEO", "OEX", "XND"}
+OCC_RE = re.compile(r"^([A-Z]+)\d{6}[CP]\d{8}$")  # root, YYMMDD, C/P, strike x 1000
 
 
-def trade_end(ticker: str, expiry: str) -> tuple[int, bool]:
-    """Last moment the contract can trade (epoch ms) and whether that schedule is known.
+def series_root(symbol) -> str | None:
+    m = OCC_RE.match(str(symbol or "").strip().upper())
+    return m.group(1) if m else None
 
-    Equity and ETF options trade until 4 p.m. New York time on the expiry date. For index options
-    the series schedule is unknown, so the conservative cutoff is 4 p.m. on the business day before.
+
+def trade_end(ticker: str, expiry: str, symbol=None) -> tuple[int | None, bool]:
+    """Last moment the contract can trade (epoch ms) and whether that cutoff is known.
+
+    Equity and ETF options: 4 p.m. New York time on the expiry date. Index options: by series,
+    from the contract symbol (AM-settled: 4 p.m. the business day before; PM-settled: 4 p.m. on
+    the expiry date). An index series that can't be resolved returns (None, False).
     """
     day = pd.Timestamp(expiry)
-    known = ticker.lstrip("^") not in INDEX_ROOTS
-    if not known:
-        day = day - pd.offsets.BDay(1)
+    if ticker.lstrip("^") in INDEX_ROOTS:
+        root = series_root(symbol)
+        if root in AM_SETTLED:
+            day = day - pd.offsets.BDay(1)
+        elif root not in PM_SETTLED:
+            return None, False
     end = (day.normalize() + pd.Timedelta(hours=16)).tz_localize("America/New_York")
-    return int(end.timestamp() * 1000), known
+    return int(end.timestamp() * 1000), True
 
 
 def _chart_chain(chain) -> tuple[list, list]:
@@ -143,7 +157,7 @@ def scan(
     for rec in result.reindex(columns=COLUMNS).to_dict("records"):
         rec["expiry"] = rec["expiry"].strftime("%Y-%m-%d") if rec["expiry"] is not None else None
         if rec["expiry"]:
-            rec["trade_end"], rec["trade_end_known"] = trade_end(ticker, rec["expiry"])
+            rec["trade_end"], rec["trade_end_known"] = trade_end(ticker, rec["expiry"], rec.get("contractSymbol"))
         rows.append({k: _clean(v) for k, v in rec.items()})
 
     return {
@@ -153,7 +167,8 @@ def scan(
         "contracts": len(chain),
         "two_sided": int((chain["quote"] == "live").sum()) if len(chain) else 0,  # same rule as pricing
         "cached": cached,
-        "asof": int(fetched_at * 1000),  # when these quotes were fetched (epoch ms)
+        "asof": int(fetched_at * 1000),  # when these quotes were fetched (epoch ms); a cache hit keeps it
+        "served_at": int(time.time() * 1000),  # when this response was built: eligibility is judged from here on
         "r": RISK_FREE_RATE,
         "q": DIVIDEND_YIELD,
         "config": {**cfg.__dict__, "mode": mode},
