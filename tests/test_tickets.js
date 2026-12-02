@@ -507,7 +507,7 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
 {
   const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
   const rt = (html.match(/function renderTickets\(\) \{[\s\S]*?\n\}/) || [""])[0];
-  check(rt.indexOf("setTimeout(refreshTimed") > -1 && rt.indexOf("setTimeout(refreshTimed") < rt.indexOf("if (!rows.length)"),
+  check(rt.indexOf("scheduleDeadlines()") > -1 && rt.indexOf("scheduleDeadlines()") < rt.indexOf("if (!data || !rows.length)"),
         "the timer is armed before the zero-match early return");
   check(T.nextCutoff([], { ...data, summary: { valid_until: NOW + 5 * 60000 } }) === NOW + 5 * 60000, "zero rows: the market read's deadline still schedules a redraw");
   const sw = (html.match(/function showWorking\(r\) \{[\s\S]*?\n\}/) || [""])[0];
@@ -608,6 +608,56 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   check(/ivrvClass\(ratio\) === "rich"/.test(charts) && /ivrvClass\(ratio\) === "cheap"/.test(charts) && /neither side has an edge/.test(charts),
         "IV vs RV chart uses the shared class and has a neutral verdict");
   check(!/ratio > 1\n/.test(charts) && !/s\.iv_rv > 1 \?/.test(html), "no separate 1.0 threshold left");
+}
+
+// 39. REVIEW 16: page-level fake-clock test of the deadline scheduler (sort between a deadline and its callback)
+{
+  const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
+  const grab = name => (html.match(new RegExp(`function ${name}\\(\\) \\{[\\s\\S]*?\\n\\}`)) || [""])[0];
+  const src = ["scheduleDeadlines", "renderTickets", "refreshTimed"].map(grab).join("\n");
+  check(src.split("function ").length === 4, "scheduler functions found in index.html");
+  let clock = NOW;
+  const timers = [], calls = { summary: 0, working: 0 };
+  const el = () => ({ hidden: false, textContent: "", classList: { contains: () => false } });
+  const els = {};
+  const ctx = {
+    ScanTickets: { now: () => clock, nextCutoff: (rs, d) => T.nextCutoff(rs, { ...d, clock: () => clock }),
+                   render: () => 1 },
+    $: id => (els[id] ||= el()), setTimeout: (fn, ms) => { timers.push({ fn, at: clock + ms }); return timers.length; },
+    clearTimeout: () => {}, renderSummary: () => { calls.summary++; }, showWorking: () => { calls.working++; }, pickRow: () => {},
+    data: { ...data, asof: NOW, summary: { valid_until: NOW + 15 * 60000 } },
+    rows: [row({ asof: NOW })], selected: null, ticketLimit: 6, cutoffTimer: null, pendingDeadline: null, Math,
+  };
+  vm.runInNewContext(src + "\nrenderTickets();", ctx);
+  check(timers.length === 1 && Math.abs(timers[0].at - (NOW + 15 * 60000 + 1000)) < 5, `armed at the 15-minute deadline: ${timers.map(t => t.at - NOW)}`);
+  // the deadline passes, but before its callback fires the user sorts the table (renderTickets again)
+  clock = NOW + 15 * 60000 + 500;
+  vm.runInNewContext("renderTickets();", ctx);
+  check(calls.summary === 1, `sorting after the deadline runs the full refresh (summary redrawn ${calls.summary}x)`);
+  // and the old callback, if it still fires, refreshes again harmlessly
+  timers[0].fn();
+  check(calls.summary === 2, "the original callback still refreshes everything");
+}
+
+// 40. REVIEW 16: VIX without a confirmed forward: quote and expiry-payoff figures only
+{
+  // Codex's case: 30-day $15 call, spot VIX 16, mid $5.10 (the future is at 20, unknown here)
+  const vix = row({ strike: 15, mid: 5.1, bid: 5.0, ask: 5.2, spot_used: 16, spot_source: "quote", forward_priced: true,
+    exercise_style: "european", iv: 0.8, dte: 30, bucket: "Deep ITM", delta: 0.8 });
+  const dv = { ...data, summary: { spot: 16 } };
+  check(T.ticketStatus(vix, dv).ok, "spot-based price bounds aren't applied without the future");
+  const t = T.ticket(vix, dv);
+  check(t && t.tv === null && t.tvShare === null && t.pProfit === null && t.theta === null && t.halfLost === null && t.move === null,
+        `no time value or model figures: ${JSON.stringify(t && { tv: t.tv, p: t.pProfit })}`);
+  check(t && near(t.cost, 510) && near(t.be, 20.1), "cost and break-even settlement still shown");
+  check(!T.chips(vix).some(c => /Δ/.test(c.text)), "no delta-bucket chip (spot sensitivity)");
+  check(!T.analogies(vix, t, dv).some(l => /dollar for dollar|half as much|lottery|melts/.test(l)), "no bucket analogies");
+  check(T.stepAnalogy(3, vix, dv) === "" && T.stepAnalogy(7, vix, dv) === "" && T.stepAnalogy(8, vix, dv) === "", "no model step analogies");
+  const src = fs.readFileSync(path.join(root, "public", "tickets.js"), "utf8");
+  check(/if \(t\.fwdUnverified\) \{/.test(src) && /At expiry it pays/.test(src), "card shows the expiry payoff instead of the melt block");
+  // with parity confirming the level, everything is back
+  const tp = T.ticket({ ...vix, spot_source: "parity" }, dv);
+  check(tp && tp.tv != null && tp.pProfit != null, "confirmed level: full figures");
 }
 
 if (fails.length) {

@@ -406,26 +406,33 @@ def coverage(chain: pd.DataFrame, returned: dict, in_window: int) -> dict:
     """
     have: dict = {}
     quote_spot = []
+    multi = False
     if not chain.empty:
         exp = chain["expiry"].dt.strftime("%Y-%m-%d")
         # A side is usable if some contract on it has a live quote or a traded price; rows that
         # survive only by borrowing the other side's IV (no quote, no last) do not count.
         usable = (chain["quote"] == "live") | (chain["mid"] > 0)
+        # Sides are tracked per settlement series: usable SPX calls and SPXW puts on one expiry
+        # are not "both sides" (each series is priced and charted on its own).
+        series = chain["series"].fillna("") if "series" in chain else pd.Series("", index=chain.index)
+        multi = series.nunique() > 1   # name the series only when an expiry can hold more than one
+        for (e, sr), g in chain.groupby([exp, series]):
+            have.setdefault(e, {})[sr] = set(g.loc[usable[g.index], "type"])
         for e, g in chain.groupby(exp):
-            have[e] = set(g.loc[usable[g.index], "type"])
             if (g["spot_source"] == "quote").any():
                 quote_spot.append(e)
     scanned, missing, one_sided = [], [], []
     for e, sent in returned.items():
-        sides = have.get(e, set())
-        if not sides:
+        by_series = {sr: sides for sr, sides in have.get(e, {}).items() if sides}
+        if not by_series:
             missing.append(e)
             continue
         scanned.append(e)
-        for kind in ("call", "put"):
-            if kind not in sides:
-                one_sided.append({"expiry": e, "missing": kind,
-                                  "reason": "no usable quotes" if kind in sent else "not returned"})
+        for sr, sides in sorted(by_series.items()):
+            for kind in ("call", "put"):
+                if kind not in sides:
+                    one_sided.append({"expiry": e, "missing": kind, **({"series": sr} if multi and sr else {}),
+                                      "reason": "no usable quotes" if kind in sent else "not returned"})
     return {"expiries_scanned": len(scanned), "expiries_in_window": in_window,
             "expiries_missing": missing, "expiries_one_sided": one_sided,
             "expiries_quote_spot": sorted(quote_spot)}
@@ -785,7 +792,8 @@ def coverage_note(s: dict) -> str:
         n = len(s["expiries_missing"])
         notes.append(f"no data for {n} expir{'y' if n == 1 else 'ies'}")
     for side in ("put", "call"):
-        gone = [o["expiry"] for o in s.get("expiries_one_sided", []) if o["missing"] == side]
+        gone = [o["expiry"] + (f" ({o['series']})" if o.get("series") else "")
+                for o in s.get("expiries_one_sided", []) if o["missing"] == side]
         if gone:
             notes.append(f"{side}s missing for {', '.join(gone)}")
     if s.get("expiries_quote_spot"):

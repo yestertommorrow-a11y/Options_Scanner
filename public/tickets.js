@@ -124,6 +124,8 @@
     return "";
   }
 
+  // VIX options price off the expiry's VIX future; spot_source "parity" means the quotes confirmed it.
+  const fwdGap = row => row.forward_priced === true && row.spot_source !== "parity";
   const FRESH_MS = d => (d && fin(d.quote_max_age_ms) ? d.quote_max_age_ms : 15 * 60 * 1000);
 
   function ticketStatus(row, d) {
@@ -157,7 +159,9 @@
       return { ok: false, reason: "No IV could be derived from the quotes, so the model figures would rest on Yahoo's estimate." };
     if (!(fin(row.mid) && row.mid > 0 && fin(row.iv) && row.iv > 0))
       return { ok: false, reason: "No usable price for this contract." };
-    const bad = premiumBoundsReason(row, row.spot_used ?? (d && d.summary ? d.summary.spot : null), d);
+    // Price bounds are relative to the underlying; for VIX that is the expiry's future, so without a
+    // confirmed level they can't be checked (spot-based ones would wrongly reject valid quotes).
+    const bad = fwdGap(row) ? "" : premiumBoundsReason(row, row.spot_used ?? (d && d.summary ? d.summary.spot : null), d);
     if (bad) return { ok: false, reason: bad };
     return { ok: true, reason: "" };
   }
@@ -251,7 +255,8 @@
       pProfit: oddsWhy ? null : isCall ? pUp : (be > 0 ? 1 - pUp : 0), oddsWhy,
       theta: dayChange,                     // $ per contract over the next day, <= 0, |.| <= time value; null = unknown
       thetaPct: dayChange == null ? null : dayChange / (mid * 100),    // share of the quoted premium
-      tv: tv * 100, tvShare: Math.min(1, tv / mid),
+      // VIX without a confirmed forward: time value needs the future's level, so it isn't given
+      tv: fwdUnverified ? null : tv * 100, tvShare: fwdUnverified ? null : Math.min(1, tv / mid), fwdUnverified,
       halfLost: fwdUnverified ? null : tvNow > 1e-6 ? Math.max(0, Math.min(1, (vNow - Math.max(vHalf, exVal(Tm / 2))) / tvNow)) : null,
       toll: live && fin(row.ask) && fin(row.bid) ? (row.ask - row.bid) * 100 : null,
       tollPct: live && fin(row.spread_pct) ? row.spread_pct / 100 : null,
@@ -279,7 +284,7 @@
     if ((m = sig.match(/Cheap vs ref IV \(\+(\d+)%\)/))) out.push({ text: `Cheap vs neighbours +${m[1]}%`, tone: "success", icon: "tag" });
     if ((m = sig.match(/Rich vs ref IV \(-(\d+)%\)/))) out.push({ text: `Rich vs neighbours −${m[1]}%`, tone: "danger", icon: "flame" });
     if ((m = sig.match(/Tight spread ([\d.]+)%/))) out.push({ text: `Tight spread ${m[1]}%`, tone: "accent", icon: "arrows-minimize" });
-    const b = BUCKET_CHIP[row.bucket];
+    const b = fwdGap(row) ? null : BUCKET_CHIP[row.bucket];   // delta from spot VIX isn't the contract's sensitivity
     if (b) out.push({ text: b[0], tone: b[1], icon: b[2],
                       title: `Delta group ${row.bucket}: moves about ${fin(row.delta) ? Math.round(Math.abs(row.delta) * 100) : "?"} cents per $1 in the stock. This is sensitivity, not the chance of profit.` });
     // The expiry's option quotes did not confirm a price, so Yahoo's (possibly stale) stock quote
@@ -310,7 +315,8 @@
       if (row.edge_pct > 0) lines.push(`Like buying a dollar for ${cents} cents: the market price sits below what the options around it imply. Bargains like this can also mean the crowd knows something the model doesn't.`);
       else lines.push(`Like paying $${(cents / 100).toFixed(2)} for a dollar of protection, the way people overpay for flood insurance after the river rises. Sellers of rich options collect that extra; buyers need a bigger move to win.`);
     }
-    if (row.bucket === "Lotto")
+    if (t.fwdUnverified) { /* bucket lines describe spot sensitivity and decay: withheld */ }
+    else if (row.bucket === "Lotto")
       lines.push(`Like a lottery ticket: cheap at ${usd(t.cost)}` + (t.pProfit == null ? ". " : `, and the model gives it about ${pc(t.pProfit)} chance of finishing past break-even. `) +
         (t.halfLost != null ? `If ${und} stays put, about ${pc(t.halfLost)} of the time value melts in the first half of the ${t.days <= 1 ? "time" : t.days + " days"} left, so the move has to come soon.` : ""));
     else if (row.bucket === "Directional")
@@ -369,6 +375,15 @@
       metric("Model chance of profit", t.pProfit == null ? "n/a" : pc(t.pProfit));
       if (t.pProfit == null) el("p", "t-snap", card, `No model odds: ${t.oddsWhy}.`);
 
+      if (t.fwdUnverified) {
+        el("p", "t-snap", card, `No time value, decay or odds: VIX options price off the ${row.expiry} VIX future, and these quotes didn't confirm its level. ` +
+          `At expiry it pays ${t.isCall ? `max(settlement − ${usd(t.K, 2)}, 0)` : `max(${usd(t.K, 2)} − settlement, 0)`} × 100; break-even is a settlement of ${usd(t.be, 2)}.`);
+        const bot = el("div", "t-row", card);
+        el("span", "", bot, t.toll != null ? `Round-trip toll ${usd(t.toll)} (${pc(t.tollPct, 1)})` : "No live quote: toll unknown");
+        if (fin(snapAt(row, d))) el("p", "t-snap", card, `Mid of a Yahoo ${openAt(row, d) === false ? "last-session" : "delayed"} quote retrieved ${etTime(snapAt(row, d))}: indicative, not a live price.`);
+        for (const line of analogies(row, t, d)) el("p", "analogy t-an", card, line);
+        continue;
+      }
       const melt = el("div", "t-melt", card);
       const top = el("div", "t-row", melt);
       el("span", "", top, t.byExpiry ? "Melt by the expiry close (time decay)" : "Daily melt (time decay)");
@@ -508,6 +523,7 @@
   function stepAnalogy(stepNo, row, d) {
     const t = ticket(row, d);
     if (!t) return "";  // no analogy built on a price you could not trade at
+    if (t.fwdUnverified && stepNo !== 2) return "";  // only the quote-based toll survives without the VIX future
     switch (stepNo) {
       case 2: return t.toll != null ? `Analogy: a toll booth you pay on the way in and again on the way out: about ${usd(t.toll)} per contract here.` : "";
       case 3: return `Analogy: time value is an ice cube. Intrinsic value is the part that doesn't melt; the ${usd(t.tv)} of time value melts to zero by expiry.`;

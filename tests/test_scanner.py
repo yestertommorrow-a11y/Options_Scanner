@@ -299,6 +299,18 @@ def test_standard_only():
           "SPXW prices, IVs and pairing are unchanged by SPX quotes on the same expiry")
     check(set(both["series"].dropna()) == {"SPX", "SPXW"}, "each row keeps its series")
     check(sc.primary_series(both, "^SPX") == "SPXW", "summary built from the PM series when both are listed")
+    # REVIEW 16: AM calls + PM puts on one expiry are NOT both sides: each series lacks one
+    e7 = (TODAY + pd.Timedelta(days=7)).strftime("%y%m%d")
+    half = pd.DataFrame([dict(fair_row(k, kind, dte=7), contractSymbol=f"{root}{e7}{kind[0].upper()}{k * 1000:08d}")
+                         for root, kind in (("SPX", "call"), ("SPXW", "put")) for k in range(96, 105)])
+    ch = sc.prepare_by_series(half, 100.0, TODAY)
+    exp7 = (TODAY + pd.Timedelta(days=7)).strftime("%Y-%m-%d")
+    cov = sc.coverage(ch, {exp7: ["call", "put"]}, 1)
+    gaps = sorted((o["series"], o["missing"]) for o in cov["expiries_one_sided"])
+    check(gaps == [("SPX", "put"), ("SPXW", "call")], f"per-series missing sides: {gaps}")
+    check("(SPXW)" in sc.coverage_note(cov) and "(SPX)" in sc.coverage_note(cov), f"coverage note names the series: {sc.coverage_note(cov)}")
+    single = sc.coverage(sc.prepare_by_series(half[half["contractSymbol"].str.startswith("SPXW")], 100.0, TODAY), {exp7: ["call", "put"]}, 1)
+    check(all("series" not in o for o in single["expiries_one_sided"]), "one series only: no series label noise")
     nosym, n = sc.standard_only(raw.drop(columns="contractSymbol"), "TEST")
     check(n == 0 and len(nosym) == len(raw), "no symbol column: rows kept (flagged unverified by the API)")
 

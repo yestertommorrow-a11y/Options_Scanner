@@ -119,6 +119,7 @@ def _chart_chain(chain) -> tuple[list, list]:
         atm_k = g.loc[(g["strike"] - spot).abs().idxmin(), "strike"]
         atm_iv = float(g.loc[g["strike"] == atm_k, "iv"].mean())
         expiries.append({"expiry": e, "dte": int(dte), "spot": round(spot, 4),
+                         "series": (str(g["series"].iloc[0]) if "series" in g and isinstance(g["series"].iloc[0], str) else None),
                          "spot_source": str(g["spot_source"].iloc[0]),
                          "atm_iv": round(atm_iv, 6) if math.isfinite(atm_iv) else None})
     return rows, sorted(expiries, key=lambda x: x["dte"])
