@@ -30,14 +30,17 @@ function bsRef(S, K, Ty, r, q, s, call) {
 }
 const pAboveRef = (S, X, Ty, r, q, s) => NR((Math.log(S / X) + (r - q - s * s / 2) * Ty) / (s * Math.sqrt(Ty)));
 
-const data = { ticker: "TEST", r: 0.045, q: 0.0, summary: { spot: 100 } };
 const NOW = Date.UTC(2026, 11, 1, 15, 0);           // scan time: Tue 1 Dec 2026, 10:00 a.m. ET
 const H = 3.6e6;                                      // one hour in ms
+// The current API shape: snapshot time sent, clock pinned to it (real time is past these cutoffs).
+const data = { ticker: "TEST", r: 0.045, q: 0.0, summary: { spot: 100 }, asof: NOW, clock: () => NOW };
 const timed = (hours, known = true) => ({ trade_end: NOW + hours * H, trade_end_known: known });
 const dataNow = { ...data, asof: NOW, clock: () => NOW };   // clock pinned: real time is past these cutoffs
 const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, dte: 30, spot_used: 100, spot_source: "parity",
   bid: 1.95, ask: 2.05, last: 2, quote: "live", iv_source: "mid", spread_pct: 5, signal: "UOA 2.0x", bucket: "Sensible",
-  delta: 0.3, edge_pct: null, theo: null }, o);
+  delta: 0.3, edge_pct: null, theo: null, deliverable_ok: true, trade_end_known: true }, o,
+  // default cutoff: dte days ahead (half a day for 0DTE), matching the model's T = max(dte, 0.5) / 365
+  "trade_end" in o || "trade_end_earliest" in o ? {} : { trade_end: NOW + Math.max(o.dte ?? 30, 0.5) * 24 * H });
 
 // 1. call: cost, max loss, break-even, chance of profit, toll
 {
@@ -66,12 +69,12 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
     [{ iv: null }, /No usable price/],
   ];
   for (const [o, re] of cases) {
-    const r = row(o), st = T.ticketStatus(r);
+    const r = row(o), st = T.ticketStatus(r, data);
     check(!st.ok && re.test(st.reason), `${JSON.stringify(o)}: status ${JSON.stringify(st)}`);
     check(T.ticket(r, data) === null, `${JSON.stringify(o)}: ticket figures must be withheld`);
     check(T.stepAnalogy(3, r, data) === "" && T.stepAnalogy(8, r, data) === "", `${JSON.stringify(o)}: no analogy on an untradable price`);
   }
-  check(T.ticketStatus(row({ iv_source: "pair" })).ok, "paired IV with a live quote is usable");
+  check(T.ticketStatus(row({ iv_source: "pair" }), data).ok, "paired IV with a live quote is usable");
   check(T.ticket(row({ spot_used: null }), { ...data, summary: { spot: null } }) === null, "no figures without a stock price");
 }
 
@@ -269,7 +272,8 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
     const sb = { window: {}, Math, isFinite, Number, String, JSON, Date: SlowDate, performance: { now: () => perf } };
     vm.runInNewContext(fs.readFileSync(path.join(root, "public", "tickets.js"), "utf8"), sb);
     const T2 = sb.window.ScanTickets;
-    const resp = { ...data, asof: NOW + 55 * 60000, served_at: NOW + 55 * 60000, recv_perf: 1000 };  // received 5 min before an 11:00 cutoff
+    const { clock: _c, ...noHook } = data;              // no test clock: exercise the real one
+    const resp = { ...noHook, asof: NOW + 55 * 60000, served_at: NOW + 55 * 60000, recv_perf: 1000 };  // received 5 min before an 11:00 cutoff
     check(T2.ticketStatus(atClose, resp).ok, "before the cutoff (server time)");
     perf += 6 * 60000; wall += 6 * 60000;                  // 6 minutes pass on both clocks
     check(!T2.ticketStatus(atClose, resp).ok, "slow wall clock: cutoff still applies on server-anchored time");
@@ -279,11 +283,12 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   const openPage = { ...data, asof: NOW, clock: () => clockNow };
   check(T.ticketStatus(atClose, openPage).ok, "before the cutoff: ticket shown");
   check(T.nextCutoff([atClose, row({ ...timed(5) }), row({})], openPage) === NOW + 15 * 60000, "next redraw: the quotes' 15-minute freshness deadline");
-  check(T.nextCutoff([atClose], { ...data, clock: () => NOW }) === NOW + H, "without a snapshot time, the next redraw is the cutoff");
+  check(T.nextCutoff([atClose], { ...data, asof: NOW + 50 * 60000, clock: () => NOW + 50 * 60000 }) === NOW + H,
+        "cutoff before the freshness deadline: redraw at the cutoff");
   clockNow = NOW + H;
   check(!T.ticketStatus(atClose, openPage).ok && T.nextCutoff([atClose], openPage) === null, "page left open across the cutoff: figures withdrawn");
   const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
-  check(/nextCutoff\(rows, data\)[\s\S]{0,300}setTimeout\(renderTickets, [^;]*ScanTickets\.now\(data\)/.test(html),
+  check(/nextCutoff\(rows, data\)[\s\S]{0,300}setTimeout\(refreshTimed, [^;]*ScanTickets\.now\(data\)/.test(html),
         "page schedules the redraw on the same server-anchored clock");
   check(/d\.recv_perf = performance\.now\(\)/.test(html), "response arrival is anchored with performance.now()");
   // REVIEW 5, FINDING 2: an unresolved index series is not suppressed; it says the cutoff is unknown
@@ -291,7 +296,7 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   const tu = T.ticket(unknown, dataNow);
   check(T.ticketStatus(unknown, dataNow).ok && tu && !tu.byExpiry && tu.hoursLeft === null, "unknown cutoff: ticket shown, no expiry claim");
   const unknown0 = row({ dte: 0, trade_end: null, trade_end_known: false });
-  check(/last trading time isn't verified/.test(T.ticketStatus(unknown0, dataNow).reason) && T.ticket(unknown0, dataNow) === null,
+  check(/didn't say when this contract stops trading/.test(T.ticketStatus(unknown0, dataNow).reason) && T.ticket(unknown0, dataNow) === null,
         "unknown cutoff on expiry day: not shown as tradable");
   // REVIEW 7, FINDING 3: AM-settled index after its possible final session (Thu 5:05 p.m., Friday expiry)
   const amFri = row({ dte: 1, trade_end: null, trade_end_known: false, trade_end_earliest: NOW + 6 * H });  // Thu 4 p.m.
@@ -299,7 +304,7 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   const sAm = T.ticketStatus(amFri, thu505);
   check(!sAm.ok && /may have stopped trading/.test(sAm.reason) && T.ticket(amFri, thu505) === null, `index after its earliest cutoff: ${JSON.stringify(sAm)}`);
   check(T.ticketStatus(amFri, { ...data, asof: NOW, clock: () => NOW }).ok, "index before its earliest cutoff: shown");
-  check(T.nextCutoff([amFri], { ...data, clock: () => NOW }) === NOW + 6 * H, "redraw at the earliest plausible cutoff");
+  check(T.nextCutoff([amFri], { ...data, asof: NOW + 5.9 * H, clock: () => NOW }) === NOW + 6 * H, "redraw at the earliest plausible cutoff");
   check(T.chips(unknown).some(c => c.text === "Cutoff unknown"), "unknown cutoff chip");
   check(!T.chips(row({ ...timed(5) })).some(c => c.text === "Cutoff unknown"), "no chip when the cutoff is known");
   // 9:30 a.m. scan, expiry tomorrow at 4 p.m.: 30.5 hours left, so NOT all time value goes "by tomorrow"
@@ -308,9 +313,17 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   check(t30 && !t30.byExpiry && near(t30.hoursLeft, 30.5) && t30.theta > -t30.tv + 1e-9, `30.5h left: ${t30 && t30.theta} of ${t30 && t30.tv}`);
   const t6 = T.ticket(row({ dte: 0, strike: 101, mid: 1.2, ...timed(6) }), dataNow);
   check(t6.byExpiry && near(t6.theta, -t6.tv, 1e-9), "under 24h of trading: all quoted time value melts by expiry");
-  // no cutoff from the API: no expiry claim at all
-  const tn = T.ticket(row({ dte: 1 }), data);
-  check(tn && !tn.byExpiry && tn.hoursLeft === null, "no schedule -> no 'by expiry' claim");
+  // REVIEW 8, FINDING 1 (high): a main-branch API response (no deliverable flag, snapshot time or
+  // cutoff) never produces entry tickets, even an hour after expiry, and schedules no redraw
+  const legacyRow = { type: "call", strike: 105, mid: 2, iv: 0.25, dte: 0, spot_used: 100, spot_source: "parity", bid: 1.95, ask: 2.05,
+    last: 2, quote: "live", iv_source: "mid", spread_pct: 5, signal: "UOA 2.0x", bucket: "Sensible", delta: 0.3, expiry: "2026-12-01" };
+  const legacyData = { ticker: "TEST", r: 0.045, q: 0.0, summary: { spot: 100 }, rows: [legacyRow], clock: () => NOW + 7 * H };
+  const sl = T.ticketStatus(legacyRow, legacyData);
+  check(!sl.ok && /didn't confirm this is a standard/.test(sl.reason) && T.ticket(legacyRow, legacyData) === null, `legacy row: ${JSON.stringify(sl)}`);
+  check(/didn't say when these quotes were taken/.test(T.ticketStatus({ ...legacyRow, deliverable_ok: true }, legacyData).reason), "no snapshot time: withheld");
+  check(/didn't say when this contract stops trading/.test(T.ticketStatus({ ...legacyRow, deliverable_ok: true }, { ...legacyData, asof: NOW + 7 * H }).reason),
+        "no cutoff: withheld");
+  check(T.stepAnalogy(8, legacyRow, legacyData) === "", "legacy row: no analogy figures either");
 }
 // 20. REVIEW 4, FINDING 2: presets are next-scan settings; results name the settings they used
 {
@@ -357,8 +370,15 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   check(t && !t.byExpiry && t.theta === null && /settlement time isn't known/.test(t.meltWhy), `index last-day melt withheld, not forced to 100%: ${t && t.theta}`);
   const am5 = T.ticket(row({ dte: 5, strike: 101, mid: 1.2, trade_end: null, trade_end_known: false, trade_end_earliest: NOW + 90 * H }), dataNow);
   // equity: decay runs to settlement (the 4 p.m. close), not to the 4:15 option close
-  const spy = T.ticket(row({ dte: 0, strike: 101, mid: 1.2, trade_end: NOW + 6.25 * H, settle_at: NOW + 6 * H }), dataNow);
-  check(spy && near(spy.hoursLeft, 6), "hours to settlement use settle_at");
+  const spy = T.ticket(row({ dte: 0, strike: 101, mid: 1.2, trade_end: NOW + 6.25 * H, exercise_ref: NOW + 6 * H }), dataNow);
+  check(spy && near(spy.hoursLeft, 6) && spy.byExpiry, "hours run to the closing exercise reference, not the 4:15 option close");
+  // REVIEW 8, FINDING 3: between the 4 p.m. close (default exercise reference) and the 4:15 option
+  // close, a snapshot gets no "all time value gone" claim: after-hours moves still matter
+  const after = { ...data, asof: NOW + 6.1 * H, clock: () => NOW + 6.1 * H };
+  const tAfter = T.ticket(row({ dte: 0, strike: 101, mid: 1.2, trade_end: NOW + 6.25 * H, exercise_ref: NOW + 6 * H }), after);
+  check(tAfter && tAfter.theta === null && !tAfter.byExpiry && /after-hours moves/.test(tAfter.meltWhy), `after the closing reference: ${tAfter && tAfter.meltWhy}`);
+  check(/unless the stock moves after hours/.test(T.stepAnalogy(8, row({ dte: 0, strike: 101, mid: 1.2, trade_end: NOW + 6.25 * H, exercise_ref: NOW + 6 * H }), dataNow)),
+        "expiry-day wording names the close as the default exercise reference");
   check(am5 && am5.theta !== null && am5.theta > -am5.tv + 1e-9, "index series further out: model daily melt still shown");
   check(!/stops trading within a day/.test(T.stepAnalogy(8, am, dataNow)), "no 'all of it' wording for an index series");
 }
@@ -369,6 +389,17 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   const sw = (html.match(/function showWorking\(r\) \{[\s\S]{0,700}/) || [""])[0];
   check(/if \(r\.deliverable_ok === false\)/.test(sw) && /return;/.test(sw) && sw.indexOf("deliverable_ok") < sw.indexOf("const S ="),
         "showWorking checks the deliverable before any standard-contract formula");
+}
+
+// 26. REVIEW 8, FINDING 4: the open worked example is redrawn when the cards' timer fires
+{
+  const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
+  const fn = (html.match(/function refreshTimed\(\) \{[\s\S]*?\n\}/) || [""])[0];
+  check(/renderTickets\(\)/.test(fn) && /showWorking\(selected\)/.test(fn), "timer refreshes the cards and the selected worked example");
+  const rt = (html.match(/function renderTickets\(\) \{[\s\S]*?\n\}/) || [""])[0];
+  check(/ScanTickets\.render\(/.test(rt) && !/ScanTickets\.render\(/.test(fn), "renderTickets itself draws the cards (refreshTimed only re-calls it)");
+  const sw = (html.match(/function showWorking\(r\) \{[\s\S]*?\n\}/) || [""])[0];
+  check(/ticketStatus\(r, data\)/.test(sw) && /Historical snapshot/.test(sw), "worked example marks an expired / stale contract's figures as historical");
 }
 
 if (fails.length) {

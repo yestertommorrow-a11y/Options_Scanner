@@ -508,12 +508,18 @@ function renderTickets() {
   // When a listed contract stops trading while the page is open, redraw so its figures are withheld.
   const next = ScanTickets.nextCutoff(rows, data);
   // Delay measured on the same server-anchored, monotonic clock the eligibility checks use.
-  if (next != null) cutoffTimer = setTimeout(renderTickets, Math.min(Math.max(next - ScanTickets.now(data), 0) + 1000, 2 ** 31 - 1));
+  if (next != null) cutoffTimer = setTimeout(refreshTimed, Math.min(Math.max(next - ScanTickets.now(data), 0) + 1000, 2 ** 31 - 1));
   const shown = ScanTickets.render($("tickets"), data, rows, { limit: ticketLimit, selected, onPick: pickRow });
   $("ticketBox").hidden = shown === 0;
   const more = rows.length > shown && shown >= ticketLimit;
   $("moreTickets").hidden = !more;
   if (more) $("moreTickets").textContent = `Show ${Math.min(6, rows.length - shown)} more tickets (${shown} of ${rows.length} shown; the table lists all)`;
+}
+// A cutoff or freshness deadline passed: redraw the cards AND the open worked example, so its decay
+// figures and bargain/overpay analogies are withdrawn with the card's.
+function refreshTimed() {
+  renderTickets();
+  if (selected && !$("workBox").hidden) showWorking(selected);
 }
 $("moreTickets").addEventListener("click", () => { ticketLimit += 6; renderTickets(); });
 
@@ -802,7 +808,9 @@ function showWorking(r) {
   const spotWhy = r.spot_source === "quote"
     ? "Yahoo's stock quote: this expiry's call and put quotes were too wide, too few or did not agree on a price, so no Rich/Cheap verdict is given here"
     : "the price this expiry's option quotes imply, via put-call parity";
-  $("workHint").textContent = `Spot S = ${f(S)} (${spotWhy}), strike K = ${f(K)}, risk-free rate r = ${pct(rr)}, dividend yield q = ${pct(q)}. Small differences in the last decimal come from rounding.`;
+  const st = ScanTickets.ticketStatus(r, data);
+  $("workHint").textContent = (st.ok ? "" : `Historical snapshot: ${st.reason} The steps below show how the scan's figures were worked out from the quotes at the time; they are not a current price. `) +
+    `Spot S = ${f(S)} (${spotWhy}), strike K = ${f(K)}, risk-free rate r = ${pct(rr)}, dividend yield q = ${pct(q)}. Small differences in the last decimal come from rounding.`;
   $("steps").innerHTML = steps.map(([t, c, p]) => {
     const a = analogyOn ? ScanTickets.stepAnalogy(parseInt(t, 10), r, data) : "";
     return `<div class="step"><h3>${esc(t)}</h3><div class="calc">${esc(c)}</div><p>${esc(p)}</p>${a ? `<p class="analogy">${esc(a)}</p>` : ""}</div>`;

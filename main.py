@@ -75,14 +75,16 @@ def trade_end(ticker: str, expiry: str, symbol=None) -> dict:
     days; the previous session when the exchange is shut). Index options: unknown (series-specific).
     trade_end_earliest: for an unknown cutoff, the earliest plausible one (an AM-settled series'
     last session is the one before expiry), so stale quotes aren't shown as tradable after it.
-    settle_at: when the payoff is fixed (equity/ETF: the underlying's close that day); None if unknown.
+    exercise_ref: the expiry-day closing price time (equity/ETF: the underlying's close), which sets
+    the DEFAULT exercise decision for these American-style options; holders may still give contrary
+    instructions until their broker's deadline, so it is not a fixed payoff. None if unknown.
     """
     if ticker.lstrip("^").upper() in INDEX_ROOTS:
         earliest = session_close(previous_session(last_trading_day(expiry)))
-        return {"trade_end": None, "trade_end_known": False, "trade_end_earliest": _ms(earliest), "settle_at": None}
+        return {"trade_end": None, "trade_end_known": False, "trade_end_earliest": _ms(earliest), "exercise_ref": None}
     base = ticker.lstrip("^").upper()
     return {"trade_end": _ms(option_close(expiry, base)), "trade_end_known": True,
-            "trade_end_earliest": None, "settle_at": _ms(equity_option_cutoff(expiry))}
+            "trade_end_earliest": None, "exercise_ref": _ms(equity_option_cutoff(expiry))}
 
 
 def _chart_chain(chain) -> tuple[list, list]:

@@ -96,7 +96,7 @@ def run():
         check(te("AAPL", "2026-12-04") == (ny("2026-12-04 16:00"), True), "equity option cutoff is 4 p.m. ET on expiry")
         # product-specific option close: SPY/QQQ/IWM/DIA options trade until 4:15 (1:15 on early closes)
         check(te("SPY", "2026-12-04") == (ny("2026-12-04 16:15"), True), "SPY options trade until 4:15 p.m.")
-        check(main.trade_end("SPY", "2026-12-04")["settle_at"] == ny("2026-12-04 16:00"), "settlement reference: the 4 p.m. close")
+        check(main.trade_end("SPY", "2026-12-04")["exercise_ref"] == ny("2026-12-04 16:00"), "default exercise reference: the 4 p.m. close")
         # exchange calendar: early closes and holidays
         check(te("SPY", "2026-11-27") == (ny("2026-11-27 13:15"), True), "day after Thanksgiving: SPY options 1:15 p.m.")
         check(te("AAPL", "2026-12-24") == (ny("2026-12-24 13:00"), True), "Christmas Eve: 1 p.m. close")
@@ -105,7 +105,7 @@ def run():
         # index series: cutoff unknown, but never later than... the earliest plausible one is the session before
         for sym in ("SPX261218C05000000", "SPXW261202C05000000", None):
             s = main.trade_end("^SPX", "2026-12-18", sym)
-            check(s["trade_end"] is None and s["trade_end_known"] is False and s["settle_at"] is None
+            check(s["trade_end"] is None and s["trade_end_known"] is False and s["exercise_ref"] is None
                   and s["trade_end_earliest"] == ny("2026-12-17 16:00"), f"index schedule for {sym}: {s}")
         check(main.trade_end("^SPX", "2026-12-07")["trade_end_earliest"] == ny("2026-12-04 16:00"), "Monday expiry: earliest is Friday")
         check(main.trade_end("^SPX", "2026-11-30")["trade_end_earliest"] == ny("2026-11-27 13:00"), "earliest after an early close")

@@ -222,7 +222,19 @@ def standard_only(raw: pd.DataFrame, ticker: str) -> tuple[pd.DataFrame, int]:
     if "contractSymbol" not in raw:
         return raw, 0
     ok = raw["contractSymbol"].map(lambda s: deliverable_ok(ticker, s)).astype(bool)
-    return raw[ok].reset_index(drop=True), int((~ok).sum())
+    kept = raw[ok].copy()
+    # Index roots on one expiry can settle at different times (SPX at the open, SPXW at the close),
+    # so their quotes must never be averaged, paired or fitted together. Keep one series per
+    # expiry: the PM-settled one (root ends in W or P) when both are listed.
+    if ticker.lstrip("^").upper() in INDEX_ROOTS and len(kept):
+        base = ticker.lstrip("^").upper()
+        root = kept["contractSymbol"].map(series_root).fillna("")
+        pm = (root != base) & root.str.endswith(("W", "P"))
+        has_pm = pm.groupby(kept["expiry"]).transform("any")
+        single = ~has_pm | pm
+        kept = kept[single]
+    kept = kept.reset_index(drop=True)
+    return kept, int(len(raw) - len(kept))
 
 
 def fetch_chain(ticker: str, min_dte: int, max_dte: int, max_expiries: int = 12):

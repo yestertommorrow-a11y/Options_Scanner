@@ -37,7 +37,7 @@
   const pc = (v, d = 0) => (v * 100).toFixed(d) + "%";
   const sgnPc = (v, d = 1) => (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v * 100).toFixed(d) + "%";
   // "$37 a day", or "$341 by expiry" when trading ends within a day (it can't melt for longer).
-  const meltWords = t => `${usd(Math.abs(t.theta))} ${t.byExpiry ? "by expiry" : "a day"}`;
+  const meltWords = t => `${usd(Math.abs(t.theta))} ${t.byExpiry ? "by the expiry close" : "a day"}`;
   // Hours from when the quotes were fetched (d.asof) to the contract's last trading moment
   // (row.trade_end, from the API). null when either is missing: no precise timing is claimed then.
   // Earliest moment ahead at which a ticket changes (a contract's cutoff or the quotes' freshness
@@ -50,10 +50,11 @@
         if (fin(t) && t > now && (best == null || t < best)) best = t;
     return best;
   }
-  // Hours from the quote snapshot to when the payoff is fixed: settle_at (the underlying's close)
-  // when the API knows it, else the trading cutoff. Decay runs to settlement, not to the last trade.
+  // Hours from the quote snapshot to the expiry-day closing price (row.exercise_ref): for American
+  // equity/ETF options it sets the DEFAULT exercise decision (holders may still instruct otherwise
+  // until their broker's deadline). Falls back to the trading cutoff.
   function hoursLeft(row, d) {
-    const end = fin(row.settle_at) ? row.settle_at : row.trade_end;
+    const end = fin(row.exercise_ref) ? row.exercise_ref : row.trade_end;
     return fin(end) && d && fin(d.asof) ? (end - d.asof) / 3.6e6 : null;
   }
   // Is it past the contract's cutoff NOW? Judged against the current time (never earlier than the
@@ -108,14 +109,20 @@
     const live = row.quote ? row.quote === "live" : (row.bid > 0 && row.ask > 0 && row.ask >= row.bid);
     if (fin(row.trade_end) && nowMs(d) >= row.trade_end)
       return { ok: false, reason: `Trading in this contract ended ${etTime(row.trade_end)}, so the quote can't be dealt any more.` };
+    // Every safeguard below needs metadata the API must send explicitly. A response without it
+    // (an older server, a rollback) is shown as scan rows only, never as entry tickets.
     if (row.deliverable_ok === false)
       return { ok: false, reason: "This looks like an adjusted or non-standard contract (it may not deliver 100 shares), so cost, break-even and odds can't be worked out the usual way." };
-    if (d && fin(d.asof) && nowMs(d) - d.asof > FRESH_MS(d))
+    if (row.deliverable_ok !== true)
+      return { ok: false, reason: "The server didn't confirm this is a standard 100-share contract, so no ticket figures are shown." };
+    if (!(d && fin(d.asof)))
+      return { ok: false, reason: "The server didn't say when these quotes were taken, so they can't be shown as a cost to enter." };
+    if (!fin(row.trade_end) && !(row.trade_end_known === false && fin(row.trade_end_earliest)))
+      return { ok: false, reason: "The server didn't say when this contract stops trading, so it isn't shown as tradable." };
+    if (nowMs(d) - d.asof > FRESH_MS(d))
       return { ok: false, reason: `These quotes were fetched ${Math.round((nowMs(d) - d.asof) / 60000)} minutes ago, so they are too old to show as a cost to enter. Press Fetch & Scan for current prices.` };
     if (row.trade_end_known === false && fin(row.trade_end_earliest) && nowMs(d) >= row.trade_end_earliest)
       return { ok: false, reason: `This index series may have stopped trading ${etTime(row.trade_end_earliest)} (series settled at the next morning's open stop the session before), and its exact cutoff isn't verified, so it isn't shown as tradable.` };
-    if (row.trade_end_known === false && !fin(row.trade_end_earliest) && row.dte <= 1)
-      return { ok: false, reason: "It expires within a day and this index series' last trading time isn't verified (some stop trading the day before), so it isn't shown as tradable." };
     if (row.quote === "crossed" || row.iv_source === "crossed")
       return { ok: false, reason: "Crossed quote (bid above ask), so there is no tradable price." };
     if (row.iv_source === "rejected")
@@ -160,16 +167,22 @@
     // settle at the NEXT morning's open) have no known cutoff, so their decay is the model's. Otherwise a model mark at or below
     // intrinsic (European value of an American option, or a paired IV that doesn't fit this quote)
     // gives no usable share: melt is unknown.
-    const atExpiry = hl != null && hl <= 24;
+    // Snapshot taken at or after the closing reference (SPY options trade until 4:15): the close is
+    // in, and what is left depends on after-hours moves and exercise instructions: no melt claim.
+    const pastRef = hl != null && hl <= 0;
+    const atExpiry = hl != null && hl > 0 && hl <= 24;
     // With a day or less left and no known settlement time (index series: some settle at the next
     // morning's open), the last-day decay can't be placed in time, so it is withheld.
     const horizonUnknown = !atExpiry && hl == null && row.trade_end_known === false && row.dte <= 1;
-    const meltShare = atExpiry ? 1
+    const meltShare = pastRef ? (tv > 0.005 ? null : 0)
+      : atExpiry ? 1
       : horizonUnknown ? (tv > 0.005 ? null : 0)
       : tvNow > 1e-9 ? Math.max(0, Math.min(1, (tvNow - Math.max(tvTomorrow, 0)) / tvNow))
       : tv > 0.005 ? null : 0;
     const dayChange = meltShare == null ? null : -meltShare * tv * 100;
-    const meltWhy = meltShare != null ? "" : horizonUnknown
+    const meltWhy = meltShare != null ? "" : pastRef
+      ? "the closing price that sets the default exercise decision is already in; what's left depends on after-hours moves and exercise instructions"
+      : horizonUnknown
       ? "its settlement time isn't known (some index series settle at the next morning's open)"
       : "the model values it at or below exercise value";
     return {
@@ -293,7 +306,7 @@
 
       const melt = el("div", "t-melt", card);
       const top = el("div", "t-row", melt);
-      el("span", "", top, t.byExpiry ? "Melt by expiry (time decay)" : "Daily melt (time decay)");
+      el("span", "", top, t.byExpiry ? "Melt by the expiry close (time decay)" : "Daily melt (time decay)");
       el("span", "", top, t.tv < 0.5 ? "no time value left to melt"
         : t.theta == null ? `can't be estimated: ${t.meltWhy}`
         : t.theta < -0.5 ? `${meltWords(t)} · ${pc(-t.thetaPct, 0)} of price` : "under $1 a day");
@@ -399,7 +412,7 @@
       case 8: return t.tv < 0.5 ? "Analogy: there is almost no ice left to melt: the price is nearly all intrinsic value."
         : t.theta == null ? `Analogy: rent on a bet, but the meter can't be read here: ${t.meltWhy}, so there's no saying how fast the ${usd(t.tv)} of time value melts.`
         : `Analogy: rent on a bet. Holding it one more day costs about ${usd(-t.theta)} per contract of the ${usd(t.tv)} time value you paid, if nothing else changes` +
-          (t.byExpiry ? " (it stops trading within a day, so that's all of it)." : ".");
+          (t.byExpiry ? " (the expiry-day close sets the default exercise decision within a day, so that's all of it unless the stock moves after hours)." : ".");
       case 12: {
         if (!(fin(row.edge_pct) && row.theo > 0)) return "";
         const cents = Math.round(row.mid / row.theo * 100);
