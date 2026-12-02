@@ -180,6 +180,25 @@ def run():
         rows, exps = main._chart_chain(idx)
         check(len(rows) == len(idx[idx["series"] == "SPXW"]) and len(exps) == 1, f"chart rows {len(rows)} from one series of {len(idx)}")
 
+        # REVIEW 11, FINDING 2: an explicit per-product series map (SPXO is AM-settled, kept)
+        check(main.deliverable_ok("^SPX", "SPXO261216C05000000") and not main.deliverable_ok("^SPX", "SPXZ261216C05000000"),
+              "SPXO accepted, unknown roots rejected")
+        check(main.contract_terms("^SPX", "SPXO261216C05000000")["settlement"] == "AM"
+              and main.trade_end("^SPX", "2026-12-16", "SPXO261216C05000000")["trade_end_known"] is False, "SPXO: AM-settled schedule")
+        mix = pd.DataFrame([dict(fair_row(k, kind, dte=7), contractSymbol=f"{root}{(TODAY + pd.Timedelta(days=7)).strftime('%y%m%d')}{kind[0].upper()}{k * 1000:08d}")
+                            for root in ("SPXO", "SPXW") for k in range(96, 105) for kind in ("call", "put")])
+        kept, n = sc.standard_only(mix, "^SPX")
+        both = sc.prepare_by_series(kept, 100.0, TODAY)
+        check(n == 0 and set(both["series"]) == {"SPXO", "SPXW"} and set(sc.one_series_per_expiry(both)["series"]) == {"SPXW"}
+              and sc.primary_series(both, "^SPX") == "SPXW", "mixed SPXO/SPXW expiry: both priced, charts/summary use SPXW")
+        # REVIEW 11, FINDING 3: the summary carries its own retrieval time and validity window
+        t0 = pd.Timestamp("2026-12-04 15:50", tz="America/New_York").timestamp()
+        w = main._summary_window("AAPL", {"expiry": "2026-12-04", "fetched_at": t0}, t0 + 60)
+        check(w["asof"] == int(t0 * 1000) and w["valid_until"] == ny("2026-12-04 16:00"), f"summary window ends at the cutoff: {w}")
+        w2 = main._summary_window("AAPL", {"expiry": "2026-12-11", "fetched_at": t0}, t0 + 60)
+        check(w2["valid_until"] == int(t0 * 1000) + 15 * 60000, "otherwise 15 minutes after retrieval")
+        check(isinstance(b.get("summary", {}).get("valid_until"), int) or st != 200, "every response's summary has a validity window")
+
         # flat price history: RV 0, ratio omitted, still a valid 200
         st, b = get(ticker="FLAT")
         check(st == 200 and b["summary"]["rv20"] == 0 and "iv_rv" not in b["summary"], "flat history summary")

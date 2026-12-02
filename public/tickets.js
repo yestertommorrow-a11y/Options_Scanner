@@ -52,6 +52,8 @@
     for (const r of rows)
       for (const t of [r.trade_end, r.trade_end_earliest, r.exercise_ref])
         if (fin(t) && t > now && (best == null || t < best)) best = t;
+    const vu = d && d.summary ? d.summary.valid_until : null;       // the market read's own deadline
+    if (fin(vu) && vu > now && (best == null || vu < best)) best = vu;
     return best;
   }
   // Hours from the quote snapshot to the expiry-day closing price (row.exercise_ref): for American
@@ -211,7 +213,13 @@
       : horizonUnknown ? (tv > 0.005 ? null : 0)
       : tvNow > 1e-9 ? Math.max(0, Math.min(1, (vNow - vTomorrow) / tvNow))
       : tv > 0.005 ? null : 0;
-    const dayChange = meltShare == null ? null : -meltShare * tv * 100;
+    // Expiry within the day: the change is from the quoted mid to the payoff at an unchanged price.
+    // For American options that is minus the time value; a European (cash-settled) option can be
+    // priced BELOW its payoff (its floor is discounted), so the change can be a gain.
+    const payoff = Math.max(isCall ? S - K : K - S, 0);
+    const dayChange = meltShare == null ? null
+      : atExpiry && !pastRef ? (payoff - mid) * 100
+      : -meltShare * tv * 100;
     // Odds need the price-movement horizon to expiry. After the closing exercise reference the price
     // that decides the payoff is (by default) already in, and an index series with a day or less and
     // no known settlement time has no reliable horizon: the model odds are withheld in both cases.
@@ -352,6 +360,7 @@
       el("span", "", top, t.byExpiry ? "Melt by the expiry close (time decay)" : "Daily melt (time decay)");
       el("span", "", top, t.tv < 0.5 ? "no time value left to melt"
         : t.theta == null ? `can't be estimated: ${t.meltWhy}`
+        : t.theta > 0.5 ? `gains ${usd(t.theta)} by the expiry close at an unchanged price (the cash payoff is above the price)`
         : t.theta < -0.5 ? `${meltWords(t)} · ${pc(-t.thetaPct, 0)} of price` : "under $1 a day");
       const bar = el("div", "t-bar", melt);
       const fill = el("div", "t-fill" + (row.bucket === "Lotto" ? " hot" : ""), bar);
@@ -369,9 +378,22 @@
   }
 
   // ---------- one-line market weather ----------
-  function weather(s, analogyOn) {
+  // Is the summary's market read still current? Same clock and freshness rule as the tickets: it
+  // needs the server's valid_until (15 minutes after the ATM quotes were retrieved, or the summary
+  // expiry's cutoff if sooner). Without it (older server) no verdict is given.
+  function summaryCurrent(s, d) {
+    if (!s || !fin(s.valid_until)) return { ok: false, why: "the server didn't say when these quotes were retrieved" };
+    if (nowMs(d) >= s.valid_until)
+      return { ok: false, why: `the quotes behind it were retrieved ${fin(s.asof) ? etTime(s.asof) : "earlier"} and are no longer current` };
+    return { ok: true, why: "" };
+  }
+
+  function weather(s, analogyOn, d) {
     if (s.atm_iv == null) return null;
     const iv = s.atm_iv, rv = s.rv20, ratio = s.iv_rv;
+    const cur = summaryCurrent(s, d);
+    if (!cur.ok) return { tone: "neutral",
+      text: `No market read: ${cur.why}. Press Fetch & Scan for a current one.` };
     // No cheap/expensive read unless the ATM IV came from live quotes (older servers send no flag).
     if (s.atm_iv_verified !== true && s.spot_source === "quote") return {
       tone: "neutral",
@@ -453,6 +475,7 @@
       case 3: return `Analogy: time value is an ice cube. Intrinsic value is the part that doesn't melt; the ${usd(t.tv)} of time value melts to zero by expiry.`;
       case 7: return `Analogy: delta is how tightly you're roped to the stock. At ${Math.abs(row.delta).toFixed(2)} you move about ${Math.round(Math.abs(row.delta) * 100)} cents for every $1 it moves.`;
       case 8: return t.tv < 0.5 ? "Analogy: there is almost no ice left to melt: the price is nearly all intrinsic value."
+        : t.theta != null && t.theta > 0.5 ? `Analogy: negative rent. At an unchanged price the cash payoff is above today's price, so holding to the close gains about ${usd(t.theta)} per contract.`
         : t.theta == null ? `Analogy: rent on a bet, but the meter can't be read here: ${t.meltWhy}, so there's no saying how fast the ${usd(t.tv)} of time value melts.`
         : `Analogy: rent on a bet. Holding it one more day costs about ${usd(-t.theta)} per contract of the ${usd(t.tv)} time value you paid, if nothing else changes` +
           (t.byExpiry ? " (the expiry-day close sets the default exercise decision within a day, so that's all of it unless the stock moves after hours)." : ".");
@@ -469,5 +492,5 @@
     }
   }
 
-  window.ScanTickets = { render, nextCutoff, now: nowMs, weather, presetText, sameSettings, appliedText, stepAnalogy, PRESETS, APPLIES, ticket, ticketStatus, chips, analogies };
+  window.ScanTickets = { render, nextCutoff, now: nowMs, summaryCurrent, weather, presetText, sameSettings, appliedText, stepAnalogy, PRESETS, APPLIES, ticket, ticketStatus, chips, analogies };
 })();

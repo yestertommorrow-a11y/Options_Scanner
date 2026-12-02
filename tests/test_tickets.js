@@ -35,6 +35,8 @@ const H = 3.6e6;                                      // one hour in ms
 // The current API shape: snapshot time sent, clock pinned to it (real time is past these cutoffs).
 const data = { ticker: "TEST", r: 0.045, q: 0.0, summary: { spot: 100 }, asof: NOW, clock: () => NOW };
 const timed = (hours, known = true) => ({ trade_end: NOW + hours * H, trade_end_known: known });
+// market weather with a current validity window (the API's valid_until), on the pinned clock
+const W = (s, analogyOn) => T.weather({ valid_until: NOW + H, ...s }, analogyOn, data);
 const dataNow = { ...data, asof: NOW, clock: () => NOW };   // clock pinned: real time is past these cutoffs
 const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, dte: 30, spot_used: 100, spot_source: "parity",
   bid: 1.95, ask: 2.05, last: 2, quote: "live", iv_source: "mid", spread_pct: 5, signal: "UOA 2.0x", bucket: "Sensible",
@@ -154,11 +156,11 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
 // 9. market weather
 {
   const s = { atm_iv: 0.25, rv20: 0.32, iv_rv: 0.78, atm_iv_verified: true };
-  check(T.weather(s, true).tone === "success" && /umbrellas look cheap/.test(T.weather(s, true).text), "cheap weather");
-  check(T.weather({ atm_iv: 0.3, rv20: 0.2, iv_rv: 1.5, atm_iv_verified: true }, true).tone === "warning", "pricey weather");
-  check(/IV ÷ RV 0\.78/.test(T.weather(s, false).text), "plain weather text");
-  check(T.weather({ atm_iv: 0.25, rv20: 0, iv_rv: undefined, atm_iv_verified: true }, true).tone === "neutral", "zero RV handled");
-  check(T.weather({}, true) === null, "no ATM IV -> no weather line");
+  check(W(s, true).tone === "success" && /umbrellas look cheap/.test(W(s, true).text), "cheap weather");
+  check(W({ atm_iv: 0.3, rv20: 0.2, iv_rv: 1.5, atm_iv_verified: true }, true).tone === "warning", "pricey weather");
+  check(/IV ÷ RV 0\.78/.test(W(s, false).text), "plain weather text");
+  check(W({ atm_iv: 0.25, rv20: 0, iv_rv: undefined, atm_iv_verified: true }, true).tone === "neutral", "zero RV handled");
+  check(W({}, true) === null, "no ATM IV -> no weather line");
 }
 // 10. worked-example analogies
 {
@@ -205,12 +207,12 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
 // 14. REVIEW 2, FINDING 2: no cheap/expensive weather from Yahoo-fallback ATM IV, and no profit forecasts
 {
   for (const v of [false, undefined]) {
-    const w = T.weather({ atm_iv: 0.08, rv20: 0.22, iv_rv: 0.36, atm_iv_verified: v }, true);
+    const w = W({ atm_iv: 0.08, rv20: 0.22, iv_rv: 0.36, atm_iv_verified: v }, true);
     check(w.tone === "neutral" && /Yahoo's estimate/.test(w.text) && !/cheap/.test(w.text), `unverified ATM IV (${v}) -> neutral, ${w.text}`);
-    check(/no IV vs realised comparison/.test(T.weather({ atm_iv: 0.08, rv20: 0.22, iv_rv: 0.36, atm_iv_verified: v }, false).text), "plain unverified text");
+    check(/no IV vs realised comparison/.test(W({ atm_iv: 0.08, rv20: 0.22, iv_rv: 0.36, atm_iv_verified: v }, false).text), "plain unverified text");
   }
   for (const ratio of [0.5, 1.5]) {
-    const t = T.weather({ atm_iv: 0.2, rv20: 0.2 / ratio, iv_rv: ratio, atm_iv_verified: true }, true).text;
+    const t = W({ atm_iv: 0.2, rv20: 0.2 / ratio, iv_rv: ratio, atm_iv_verified: true }, true).text;
     check(!/win|collect|profit/i.test(t) && /doesn't forecast/.test(t), `weather must not predict who profits: ${t}`);
   }
 }
@@ -237,9 +239,9 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
 }
 // 17. REVIEW 3, FINDING 2: weather stays neutral when the stock price wasn't confirmed
 {
-  const w = T.weather({ atm_iv: 0.39, rv20: 0.2, iv_rv: 1.95, atm_iv_verified: false, spot_source: "quote" }, true);
+  const w = W({ atm_iv: 0.39, rv20: 0.2, iv_rv: 1.95, atm_iv_verified: false, spot_source: "quote" }, true);
   check(w.tone === "neutral" && /didn't confirm/.test(w.text) && !/cost more|cheap/.test(w.text), `stale spot weather: ${w.text}`);
-  check(/unconfirmed stock price/.test(T.weather({ atm_iv: 0.39, rv20: 0.2, iv_rv: 1.95, atm_iv_verified: false, spot_source: "quote" }, false).text), "plain stale-spot text");
+  check(/unconfirmed stock price/.test(W({ atm_iv: 0.39, rv20: 0.2, iv_rv: 1.95, atm_iv_verified: false, spot_source: "quote" }, false).text), "plain stale-spot text");
 }
 // 18. REVIEW 3, FINDING 3: melt through expiry is the whole quoted time value; unknown when the model can't split it
 {
@@ -471,6 +473,32 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   const src = fs.readFileSync(path.join(root, "public", "tickets.js"), "utf8");
   check(/openAt\(row, d\) === false \? "Cost at last session's quote"/.test(src) && /true age is unknown/.test(src),
         "per-row session label; retrieval time is not presented as quote time");
+}
+
+// 33. REVIEW 11, FINDING 1: a same-day European put priced below its cash payoff shows a gain, not a loss
+{
+  const d6k = { ...data, r: 0.045, q: 0, summary: { spot: 6000 } };
+  const eu = row({ type: "put", strike: 6100, spot_used: 6000, mid: 99.85, bid: 99.6, ask: 100.1, dte: 0, iv: 0.15, iv_source: "pair",
+    delta: -0.95, exercise_style: "european", trade_end: NOW + 6.25 * H, trade_end_earliest: NOW + 6 * H, exercise_ref: NOW + 6 * H });
+  const t = T.ticket(eu, d6k);
+  check(t && t.byExpiry && near(t.theta, 15, 1e-6), `cash payoff $100 vs mid $99.85: +$15 per contract, got ${t && t.theta}`);
+  check(/negative rent/.test(T.stepAnalogy(8, eu, d6k)) && /gains about \$15/.test(T.stepAnalogy(8, eu, d6k)), "worked example says it gains");
+  const am = T.ticket({ ...eu, exercise_style: "american", mid: 100.6, bid: 100.4, ask: 100.8 }, d6k);
+  check(am && near(am.theta, -60, 1e-6), `American same-day: minus the time value, got ${am && am.theta}`);
+}
+// 34. REVIEW 11, FINDING 3: market weather and the IV ÷ RV verdict expire with their quotes
+{
+  const s = { atm_iv: 0.25, rv20: 0.32, iv_rv: 0.78, atm_iv_verified: true, asof: NOW };
+  check(/umbrellas look cheap/.test(T.weather({ ...s, valid_until: NOW + 15 * 60000 }, true, data).text), "current read shown");
+  const stale = T.weather({ ...s, valid_until: NOW + 15 * 60000 }, true, { ...data, clock: () => NOW + 16 * 60000 });
+  check(stale.tone === "neutral" && /no longer current/.test(stale.text) && !/cheap/.test(stale.text), `stale read withdrawn: ${stale.text}`);
+  check(/didn't say when/.test(T.weather(s, true, data).text), "no validity window (older server): no verdict");
+  check(T.nextCutoff([], { ...data, summary: { valid_until: NOW + 9 * 60000 } }) === NOW + 9 * 60000, "page redraws when the market read expires");
+  const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
+  const fn = (html.match(/function refreshTimed\(\) \{[\s\S]*?\n\}/) || [""])[0];
+  check(/renderSummary\(/.test(fn), "timer redraws the summary (weather and IV ÷ RV card)");
+  const card = (html.match(/cards\.push\(\["IV ÷ RV"[\s\S]*?\]\);/) || [""])[0];
+  check(/summaryCurrent\(s, data\)/.test(card) && card.indexOf("summaryCurrent") < card.indexOf("favours buyers"), "IV ÷ RV verdict gated on freshness");
 }
 
 if (fails.length) {

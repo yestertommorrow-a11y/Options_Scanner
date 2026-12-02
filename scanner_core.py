@@ -197,7 +197,23 @@ def pick_expiries(expiries: list, max_expiries: int) -> list:
 # PM series add W or P: SPXW, NDXP, RUTW). An adjusted series (after a split, merger or special
 # dividend) trades under a root such as AAPL1 and may not deliver 100 shares, so it must never be
 # priced, paired or averaged together with standard contracts.
-INDEX_ROOTS = {"SPX", "NDX", "RUT", "VIX", "XSP", "DJX", "OEX", "XND", "MRUT", "XEO"}
+# Every option series root listed on each index, with its settlement: "AM" = the next morning's
+# opening print, "PM" = the expiry-day close. SPXO is the AM-settled SPX weekly listed alongside
+# SPXW on some dates. A root not in the map is rejected as unverified.
+INDEX_SERIES = {
+    "SPX": {"SPX": "AM", "SPXW": "PM", "SPXO": "AM", "SPXP": "PM"},
+    "NDX": {"NDX": "AM", "NDXP": "PM"},
+    "RUT": {"RUT": "AM", "RUTW": "PM"},
+    "VIX": {"VIX": "AM", "VIXW": "AM"},
+    "XSP": {"XSP": "PM"},
+    "DJX": {"DJX": "AM"},
+    "OEX": {"OEX": "PM"},
+    "XEO": {"XEO": "PM"},
+    "XND": {"XND": "PM"},
+    "MRUT": {"MRUT": "PM"},
+}
+INDEX_ROOTS = set(INDEX_SERIES)
+ROOT_SETTLEMENT = {root: s for roots in INDEX_SERIES.values() for root, s in roots.items()}
 OCC_RE = re.compile(r"^([A-Z]+\d?)(\d{6})[CP]\d{8}$")  # root (adjusted series end in a digit), YYMMDD, C/P, strike
 
 
@@ -212,7 +228,7 @@ def deliverable_ok(ticker: str, symbol) -> bool:
     if root is None:
         return False
     base = re.sub(r"[^A-Z0-9]", "", ticker.lstrip("^").upper())
-    allowed = {base, base + "W", base + "P"} if ticker.lstrip("^").upper() in INDEX_ROOTS else {base}
+    allowed = set(INDEX_SERIES[base]) if base in INDEX_SERIES else {base}
     return root in allowed
 
 
@@ -228,7 +244,6 @@ def standard_only(raw: pd.DataFrame, ticker: str) -> tuple[pd.DataFrame, int]:
 
 
 # Index series that settle on the next morning's opening print (the rest settle at the close).
-AM_SETTLED = {"SPX", "NDX", "RUT", "VIX", "VIXW", "DJX"}
 # Index options are European-style (no early exercise) except OEX.
 AMERICAN_INDEX = {"OEX"}
 
@@ -240,7 +255,7 @@ def contract_terms(ticker: str, symbol) -> dict:
         return {"series": root, "settlement": "physical", "exercise_style": "american"}
     if root is None:
         return {"series": None, "settlement": None, "exercise_style": None}
-    return {"series": root, "settlement": "AM" if root in AM_SETTLED else "PM",
+    return {"series": root, "settlement": ROOT_SETTLEMENT.get(root),
             "exercise_style": "american" if root in AMERICAN_INDEX else "european"}
 
 
@@ -265,7 +280,7 @@ def one_series_per_expiry(chain: pd.DataFrame) -> pd.DataFrame:
     keep = []
     for _, g in chain.groupby("expiry", sort=False):
         if g["series"].nunique() > 1:
-            pm = g["series"].fillna("").str.endswith(("W", "P"))
+            pm = g["series"].map(ROOT_SETTLEMENT).eq("PM")
             g = g[pm] if pm.any() else g[g["series"] == g["series"].value_counts().index[0]]
         keep.append(g)
     return pd.concat(keep)
@@ -278,7 +293,8 @@ def primary_series(chain: pd.DataFrame, ticker: str):
         return None
     counts = chain["series"].value_counts()
     base = ticker.lstrip("^").upper()
-    pm = [s for s in counts.index if s != base and str(s).endswith(("W", "P"))]
+    pm = [s for s in counts.index if ROOT_SETTLEMENT.get(s) == "PM" and s != base] or \
+         [s for s in counts.index if ROOT_SETTLEMENT.get(s) == "PM"]
     return pm[0] if pm else counts.index[0]
 
 
@@ -674,6 +690,11 @@ def summarize(chain: pd.DataFrame, spot: float, closes: pd.Series | None = None)
     pick = next((d for d in dtes if d >= 7), dtes[-1])
     e = chain[chain["dte"] == pick]
     out["dte"] = int(pick)
+    out["expiry"] = pd.Timestamp(e["expiry"].iloc[0]).strftime("%Y-%m-%d")
+    if "fetched_at" in e and e["fetched_at"].notna().any():
+        out["fetched_at"] = float(e["fetched_at"].min())  # when the summary expiry's quotes were retrieved
+    if "contractSymbol" in e:
+        out["symbol"] = str(e["contractSymbol"].iloc[0])
     if "spot_used" in e:
         spot = float(e["spot_used"].iloc[0])  # option-implied price for this expiry
         out["spot"] = spot

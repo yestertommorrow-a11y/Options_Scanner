@@ -117,6 +117,23 @@ def _chart_chain(chain) -> tuple[list, list]:
     return rows, sorted(expiries, key=lambda x: x["dte"])
 
 
+def _summary_window(ticker: str, summary: dict, fetched_at: float) -> dict:
+    """Adds when the summary's (ATM) quotes were retrieved and until when its market read may be
+    shown: the earlier of 15 minutes after retrieval and the summary expiry's earliest cutoff."""
+    s = dict(summary)
+    got = s.pop("fetched_at", None)
+    got = got if isinstance(got, (int, float)) and math.isfinite(got) else fetched_at
+    s["asof"] = int(got * 1000)
+    until = s["asof"] + QUOTE_MAX_AGE_MS
+    if s.get("expiry"):
+        t = trade_end(ticker, s["expiry"], s.get("symbol"))
+        cut = t["trade_end_earliest"] or t["trade_end"]
+        if cut:
+            until = min(until, cut)
+    s["valid_until"] = until
+    return s
+
+
 @app.get("/api/meta")
 def meta():
     return {"modes": MODES, "buckets": BUCKETS, "defaults": ScanConfig().__dict__}
@@ -176,7 +193,7 @@ def scan(
 
     return {
         "ticker": ticker,
-        "summary": {k: _clean(v) for k, v in summary.items()},
+        "summary": {k: _clean(v) for k, v in _summary_window(ticker, summary, fetched_at).items()},
         "summary_text": format_summary(ticker, summary),
         "contracts": len(chain),
         "two_sided": int((chain["quote"] == "live").sum()) if len(chain) else 0,  # same rule as pricing

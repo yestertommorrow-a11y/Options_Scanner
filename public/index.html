@@ -520,13 +520,14 @@ function renderTickets() {
 // figures and bargain/overpay analogies are withdrawn with the card's.
 function refreshTimed() {
   renderTickets();
+  renderSummary(data.ticker, data.summary);  // market weather and the IV ÷ RV verdict expire too
   if (selected && !$("workBox").hidden) showWorking(selected);
 }
 $("moreTickets").addEventListener("click", () => { ticketLimit += 6; renderTickets(); });
 
 // ---------- market weather ----------
 function renderWeather() {
-  const w = data ? ScanTickets.weather(data.summary, analogyOn) : null;
+  const w = data ? ScanTickets.weather(data.summary, analogyOn, data) : null;
   $("weather").hidden = !w;
   if (!w) return;
   $("weather").className = "weather " + w.tone;
@@ -652,7 +653,9 @@ function renderSummary(t, s) {
   }
   if (s.iv_rv != null) {
     cards.push(["IV ÷ RV", f(s.iv_rv),
-      s.atm_iv_verified !== true
+      !ScanTickets.summaryCurrent(s, data).ok
+        ? `Not compared now: ${ScanTickets.summaryCurrent(s, data).why}.`
+      : s.atm_iv_verified !== true
         ? (s.spot_source === "quote"
             ? "Not compared: the ATM IV was solved against a stock price the option quotes didn't confirm, so this ratio may reflect a stale price rather than option prices."
             : "Not compared: the ATM IV isn't backed by live two-sided quotes (part of it is Yahoo's estimate), so this ratio says nothing reliable about option prices.")
