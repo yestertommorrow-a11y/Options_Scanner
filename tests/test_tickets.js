@@ -446,6 +446,33 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   check(/row\.contractSymbol\) el\("div", "t-series"/.test(src) && /AM-settled/.test(src) && /PM-settled/.test(src), "series and settlement shown on the card");
 }
 
+// 31. REVIEW 10, FINDING 2: European puts below "strike minus spot" still have time value and decay
+{
+  const d6k = { ...data, r: 0.045, q: 0, summary: { spot: 6000 } };
+  const Ty = 90 / 365, model = bsRef(6000, 6600, Ty, 0.045, 0, 0.2, false);
+  const eu = row({ type: "put", strike: 6600, spot_used: 6000, mid: model, bid: model - 0.5, ask: model + 0.5, dte: 90, iv: 0.2,
+    iv_source: "pair", delta: -0.9, exercise_style: "european", trade_end: NOW + 90 * 24 * H });
+  const t = T.ticket(eu, d6k);
+  const floor = 6600 * Math.exp(-0.045 * Ty) - 6000;
+  check(t && near(t.tv, (model - floor) * 100, 1e-6) && t.tv > 1000, `European time value over the discounted floor: ${t && t.tv}`);
+  const modelDay = (bsRef(6000, 6600, Ty, 0.045, 0, 0.2, false) - bsRef(6000, 6600, Ty - 1 / 365, 0.045, 0, 0.2, false)) * 100;
+  check(t && t.theta < -5 && Math.abs(-t.theta - modelDay) < 15, `European decay ~ model's $${modelDay.toFixed(0)}/day, got ${t && t.theta}`);
+  const am = T.ticket({ ...eu, exercise_style: "american", mid: 601, bid: 600.5, ask: 601.5 }, d6k);
+  check(am && near(am.tv, 100, 1e-6), "American baseline unchanged (exercise value now)");
+}
+// 32. REVIEW 10, FINDING 3: freshness and the session label follow each row's own retrieval time
+{
+  const d = { ...data, asof: NOW, clock: () => NOW + 12 * 60000, market_open: true };
+  const early = row({ asof: NOW - 5 * 60000, market_open: false });   // fetched before the bell, 17 min ago
+  const late = row({ asof: NOW, market_open: true });
+  check(!T.ticketStatus(early, d).ok && /17 minutes ago/.test(T.ticketStatus(early, d).reason), "an earlier-fetched expiry expires first");
+  check(T.ticketStatus(late, d).ok, "a later-fetched expiry is still fresh");
+  check(T.nextCutoff([early, late], { ...d, clock: () => NOW }) === NOW + 10 * 60000, "redraw at the earliest row's freshness deadline");
+  const src = fs.readFileSync(path.join(root, "public", "tickets.js"), "utf8");
+  check(/openAt\(row, d\) === false \? "Cost at last session's quote"/.test(src) && /true age is unknown/.test(src),
+        "per-row session label; retrieval time is not presented as quote time");
+}
+
 if (fails.length) {
   console.log(`${fails.length} FAILED`);
   fails.forEach(f => console.log(" -", f));

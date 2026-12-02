@@ -69,6 +69,9 @@ def fixture(ticker, min_dte, max_dte):
                 for k in ks for kind in ("call", "put")]
     elif ticker == "FLAT":
         rows = [fair_row(k, kind) for k in range(94, 108, 2) for kind in ("call", "put")]
+    elif ticker == "BELL":  # REVIEW 10: a scan that crosses the opening bell (expiries fetched one by one)
+        rows = [dict(raw_row(dte=7), fetched_at=pd.Timestamp("2026-12-02 09:29:50", tz="America/New_York").timestamp()),
+                dict(raw_row(k=104, dte=30), fetched_at=pd.Timestamp("2026-12-02 09:30:20", tz="America/New_York").timestamp())]
     else:
         raise ValueError(f"No price data found for '{ticker}'.")
     rows = [r for r in rows if min_dte <= (pd.Timestamp(r["expiry"]) - TODAY).days <= max_dte]
@@ -162,6 +165,20 @@ def run():
         by = {e["dte"]: e for e in b["expiries"]}
         check(abs(by[7]["spot"] - 100) < 0.01 and abs(by[45]["spot"] - 109) < 0.01, f"per-expiry spots {by}")
         check(abs(by[7]["atm_iv"] - .11) < .002 and abs(by[45]["atm_iv"] - .22) < .002, "per-expiry ATM IV")
+
+        # REVIEW 10, FINDING 3: each row carries its own expiry's retrieval time and session state
+        st, b = get(ticker="BELL", mode="Delta Bucket", min_price=0)
+        by = {r["dte"]: r for r in b.get("rows", [])}
+        pre, post = by.get(7), by.get(30)
+        check(st == 200 and pre and post and pre["market_open"] is False and post["market_open"] is True
+              and post["asof"] - pre["asof"] == 30000 and b["asof"] == pre["asof"],
+              f"per-expiry retrieval time and session label: {[(r['dte'], r.get('asof'), r.get('market_open')) for r in b.get('rows', [])]}")
+        # REVIEW 10, FINDING 1: chart rows come from one settlement series per expiry
+        idx = sc.prepare_by_series(pd.DataFrame(
+            [dict(fair_row(k, kind, dte=7), contractSymbol=f"{root}{(TODAY + pd.Timedelta(days=7)).strftime('%y%m%d')}{kind[0].upper()}{k * 1000:08d}")
+             for root in ("SPX", "SPXW") for k in range(96, 105) for kind in ("call", "put")]), 100.0, TODAY)
+        rows, exps = main._chart_chain(idx)
+        check(len(rows) == len(idx[idx["series"] == "SPXW"]) and len(exps) == 1, f"chart rows {len(rows)} from one series of {len(idx)}")
 
         # flat price history: RV 0, ratio omitted, still a valid 200
         st, b = get(ticker="FLAT")

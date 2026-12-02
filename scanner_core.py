@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 import os
 import re
+import time
 from dataclasses import dataclass
 
 import numpy as np
@@ -255,6 +256,21 @@ def prepare_by_series(raw: pd.DataFrame, spot: float, today=None) -> pd.DataFram
     return pd.concat(parts, ignore_index=True) if parts else prepare_chain(raw.iloc[:0], spot, today)
 
 
+def one_series_per_expiry(chain: pd.DataFrame) -> pd.DataFrame:
+    """Rows of a single settlement series per expiry (the PM series, e.g. SPXW, when an expiry also
+    lists an AM one; else its most common series), for anything that draws or summarises an expiry
+    as one curve: smile chart, skew, per-expiry price and ATM IV."""
+    if chain.empty or "series" not in chain or chain["series"].nunique() < 2:
+        return chain
+    keep = []
+    for _, g in chain.groupby("expiry", sort=False):
+        if g["series"].nunique() > 1:
+            pm = g["series"].fillna("").str.endswith(("W", "P"))
+            g = g[pm] if pm.any() else g[g["series"] == g["series"].value_counts().index[0]]
+        keep.append(g)
+    return pd.concat(keep)
+
+
 def primary_series(chain: pd.DataFrame, ticker: str):
     """The series the ticker-level summary is built from: the PM index series (SPXW) when listed,
     else the most common one. None when the chain carries no series."""
@@ -301,6 +317,9 @@ def fetch_chain(ticker: str, min_dte: int, max_dte: int, max_expiries: int = 12)
             oc = t.option_chain(exp)
         except Exception:
             oc = None
+        # When THIS expiry's quotes were retrieved (expiries are fetched one by one, so a scan can
+        # span the opening bell). Yahoo gives no quote timestamp: this is retrieval time, not quote time.
+        got_at = time.time()
         sides = []
         for kind in ("call", "put"):
             frame = getattr(oc, kind + "s", None) if oc is not None else None
@@ -308,6 +327,7 @@ def fetch_chain(ticker: str, min_dte: int, max_dte: int, max_expiries: int = 12)
                 f = frame.copy()
                 f["type"] = kind
                 f["expiry"] = exp
+                f["fetched_at"] = got_at
                 frames.append(f)
                 sides.append(kind)
         returned[exp] = sides

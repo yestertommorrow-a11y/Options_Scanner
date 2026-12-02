@@ -22,7 +22,8 @@ from fastapi.staticfiles import StaticFiles
 from market_calendar import (equity_option_cutoff, last_trading_day, market_open_at, option_close_latest,
                              previous_session, session_close)
 from scanner_core import (BUCKETS, DIVIDEND_YIELD, MAX_DTE, MODES, RISK_FREE_RATE, TICKER_RE,  # noqa: F401
-                          INDEX_ROOTS, ScanConfig, contract_terms, deliverable_ok, fetch_chain, series_root,  # noqa: F401
+                          INDEX_ROOTS, ScanConfig, contract_terms, deliverable_ok, fetch_chain, one_series_per_expiry,  # noqa: F401
+                          series_root,
                            format_summary, normalize_ticker, run_scans,
                           validate_settings)
 
@@ -34,7 +35,7 @@ _cache: dict = {}
 
 COLUMNS = ["type", "expiry", "dte", "strike", "bid", "ask", "last", "mid", "volume", "oi",
            "vol_oi", "iv", "iv_yahoo", "iv_source", "quote", "otm", "spot_used", "spot_source", "moneyness", "ref_method", "ref_supported", "edge_note", "delta", "gamma", "theta", "vega", "ref_iv", "theo", "edge_pct",
-           "spread_pct", "bucket", "signal", "contractSymbol"]
+           "spread_pct", "bucket", "signal", "contractSymbol", "fetched_at"]
 
 
 def _clean(v):
@@ -94,6 +95,9 @@ def _chart_chain(chain) -> tuple[list, list]:
     """Compact per-contract arrays for the smile and activity charts."""
     if chain.empty:
         return [], []
+    # Chart rows AND per-expiry metadata come from the same single series per expiry, so a smile
+    # never joins SPX (AM-settled) and SPXW (PM-settled) points into one curve.
+    chain = one_series_per_expiry(chain)
     exp = chain["expiry"].dt.strftime("%Y-%m-%d")
     rows = [
         [e, t[0], round(float(k), 2), round(float(iv), 4), int(v), int(o), round(float(d), 3)]
@@ -104,11 +108,6 @@ def _chart_chain(chain) -> tuple[list, list]:
     # option-implied price (it differs from the summary expiry's) and its own strike window.
     expiries = []
     for (e, dte), g in chain.assign(e=exp).groupby(["e", "dte"], sort=False):
-        # One settlement series per expiry here too (SPXW over SPX when both are listed), so the
-        # chart's price and ATM IV never blend contracts that settle at different times.
-        if "series" in g and g["series"].nunique() > 1:
-            pm = g["series"].fillna("").str.endswith(("W", "P"))
-            g = g[pm] if pm.any() else g[g["series"] == g["series"].value_counts().index[0]]
         spot = float(g["spot_used"].iloc[0])
         atm_k = g.loc[(g["strike"] - spot).abs().idxmin(), "strike"]
         atm_iv = float(g.loc[g["strike"] == atm_k, "iv"].mean())
@@ -159,13 +158,20 @@ def scan(
     result = run_scans(chain, cfg, mode)
 
     chart_rows, expiries = _chart_chain(chain)
-    rows = []
+    rows, open_at = [], {}
     for rec in result.reindex(columns=COLUMNS).to_dict("records"):
         rec["expiry"] = rec["expiry"].strftime("%Y-%m-%d") if rec["expiry"] is not None else None
         if rec["expiry"]:
             rec.update(trade_end(ticker, rec["expiry"], rec.get("contractSymbol")))
         rec["deliverable_ok"] = deliverable_ok(ticker, rec.get("contractSymbol"))
         rec.update(contract_terms(ticker, rec.get("contractSymbol")))
+        # Per-row retrieval time (this expiry's fetch), else the scan's; the session label follows it.
+        got = rec.pop("fetched_at", None)
+        got = got if isinstance(got, (int, float)) and math.isfinite(got) else fetched_at
+        rec["asof"] = int(got * 1000)
+        if got not in open_at:
+            open_at[got] = market_open_at(pd.Timestamp(got, unit="s", tz="UTC"))
+        rec["market_open"] = open_at[got]
         rows.append({k: _clean(v) for k, v in rec.items()})
 
     return {
@@ -175,7 +181,9 @@ def scan(
         "contracts": len(chain),
         "two_sided": int((chain["quote"] == "live").sum()) if len(chain) else 0,  # same rule as pricing
         "cached": cached,
-        "asof": int(fetched_at * 1000),  # when these quotes were fetched (epoch ms); a cache hit keeps it
+        # Oldest retrieval time among the rows (each row also carries its own expiry's): freshness
+        # is judged per row. Retrieval time, not quote time: Yahoo sends no quote timestamp.
+        "asof": min([r["asof"] for r in rows], default=int(fetched_at * 1000)),
         "served_at": int(time.time() * 1000),  # when this response was built: eligibility is judged from here on
         # Yahoo gives no quote timestamp: these are delayed snapshots, shown as indicative and
         # withdrawn after QUOTE_MAX_AGE_MS. market_open says whether the session was open at the fetch.

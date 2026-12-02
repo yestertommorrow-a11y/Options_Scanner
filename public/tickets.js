@@ -44,7 +44,11 @@
   // deadline), as epoch ms, so the page can re-render then.
   function nextCutoff(rows, d) {
     const now = nowMs(d);
-    let best = d && fin(d.asof) && d.asof + FRESH_MS(d) > now ? d.asof + FRESH_MS(d) : null;  // freshness deadline
+    let best = null;
+    for (const r of rows) {                                    // each row's freshness deadline
+      const at = snapAt(r, d);
+      if (fin(at) && at + FRESH_MS(d) > now && (best == null || at + FRESH_MS(d) < best)) best = at + FRESH_MS(d);
+    }
     for (const r of rows)
       for (const t of [r.trade_end, r.trade_end_earliest, r.exercise_ref])
         if (fin(t) && t > now && (best == null || t < best)) best = t;
@@ -53,9 +57,14 @@
   // Hours from the quote snapshot to the expiry-day closing price (row.exercise_ref): for American
   // equity/ETF options it sets the DEFAULT exercise decision (holders may still instruct otherwise
   // until their broker's deadline). Falls back to the trading cutoff.
+  // When this row's quotes were retrieved: its own expiry's fetch time when the API sends it, else
+  // the scan's. Retrieval time only: Yahoo doesn't say when the quote itself was made.
+  const snapAt = (row, d) => (fin(row.asof) ? row.asof : d && fin(d.asof) ? d.asof : null);
+  const openAt = (row, d) => (typeof row.market_open === "boolean" ? row.market_open : d ? d.market_open : undefined);
   function hoursLeft(row, d) {
     const end = fin(row.exercise_ref) ? row.exercise_ref : row.trade_end;
-    return fin(end) && d && fin(d.asof) ? (end - d.asof) / 3.6e6 : null;
+    const at = snapAt(row, d);
+    return fin(end) && fin(at) ? (end - at) / 3.6e6 : null;
   }
   // Is it past the contract's cutoff NOW? Judged against the current time (never earlier than the
   // response time), not the quote snapshot: a cached 3:59 p.m. snapshot served at 4:01 p.m. is
@@ -125,12 +134,13 @@
       return { ok: false, reason: "This looks like an adjusted or non-standard contract (it may not deliver 100 shares), so cost, break-even and odds can't be worked out the usual way." };
     if (row.deliverable_ok !== true)
       return { ok: false, reason: "The server didn't confirm this is a standard 100-share contract, so no ticket figures are shown." };
-    if (!(d && fin(d.asof)))
+    const at = snapAt(row, d);
+    if (!fin(at))
       return { ok: false, reason: "The server didn't say when these quotes were taken, so they can't be shown as a cost to enter." };
     if (!fin(row.trade_end) && !(row.trade_end_known === false && fin(row.trade_end_earliest)))
       return { ok: false, reason: "The server didn't say when this contract stops trading, so it isn't shown as tradable." };
-    if (nowMs(d) - d.asof > FRESH_MS(d))
-      return { ok: false, reason: `These quotes were fetched ${Math.round((nowMs(d) - d.asof) / 60000)} minutes ago, so they are too old to show as a cost to enter. Press Fetch & Scan for current prices.` };
+    if (nowMs(d) - at > FRESH_MS(d))
+      return { ok: false, reason: `These quotes were fetched ${Math.round((nowMs(d) - at) / 60000)} minutes ago, so they are too old to show as a cost to enter. Press Fetch & Scan for current prices.` };
     if (fin(row.trade_end_earliest) && nowMs(d) >= row.trade_end_earliest)
       return { ok: false, reason: row.trade_end_known === false
         ? `This index series may have stopped trading ${etTime(row.trade_end_earliest)} (series settled at the next morning's open stop the session before), and its exact cutoff isn't verified, so it isn't shown as tradable.`
@@ -157,7 +167,14 @@
     if (!ticketStatus(row, d).ok || !fin(S)) return null;
     const be = isCall ? K + mid : K - mid;
     const pUp = pAbove(S, be, T, r, q, iv);
-    const intr = Math.max(isCall ? S - K : K - S, 0);
+    // Exercise-value baseline. American: what exercising now pays. European (index options, which
+    // can't be exercised early): the exercise value at expiry discounted to the horizon's start, so a
+    // deep put legitimately priced below "strike minus spot" still has time value. Unknown style:
+    // European (it is the weaker floor the bounds check also uses).
+    const american = row.exercise_style === "american";
+    const exVal = Tx => american ? Math.max(isCall ? S - K : K - S, 0)
+      : Math.max(isCall ? S * Math.exp(-q * Tx) - K * Math.exp(-r * Tx) : K * Math.exp(-r * Tx) - S * Math.exp(-q * Tx), 0);
+    const intr = exVal(T);
     const tv = Math.max(mid - intr, 0);
     const live = row.quote ? row.quote === "live" : (row.bid > 0 && row.ask >= row.bid);
     // Melt runs on the time left until trading ends when the API supplies it (a 9:30 a.m. scan of a
@@ -166,13 +183,16 @@
     const Tm = hl != null ? Math.max(hl, 0) / 8760 : T;
     // share of time value gone after half the remaining time, price and IV unchanged
     const vNow = bs(S, K, Tm, r, q, iv, isCall);
-    const tvNow = vNow - intr, tvHalf = bs(S, K, Tm / 2, r, q, iv, isCall) - intr;
+    // Melt = the drop in the option's PRICE (spot and IV held), as a share of its time value. For an
+    // American option that equals the time-value drop; for a European one the discounted floor itself
+    // moves with time, so only the price change is what the holder actually loses.
+    const tvNow = vNow - exVal(Tm), vHalf = bs(S, K, Tm / 2, r, q, iv, isCall);
     // Melt is measured on the QUOTED premium: the model says what share of its own time value goes
     // over the next calendar day (price and IV unchanged); that share is applied to the time value
     // in the quoted mid. Using the model's dollars directly broke when the model mark differs from
     // the quote (e.g. paired IV), and theta overstates the loss with about a day left. The result
     // can never exceed the time value you actually pay for.
-    const tvTomorrow = bs(S, K, Math.max(Tm - 1 / 365, 0), r, q, iv, isCall) - intr;
+    const vTomorrow = Math.max(bs(S, K, Math.max(Tm - 1 / 365, 0), r, q, iv, isCall), exVal(Math.max(Tm - 1 / 365, 0)));
     // If trading ends within the next 24 hours, all quoted time value is gone by then, whatever the
     // model says. Only claimed when the cutoff is known, which is only for equity/ETF options: they
     // settle on that session's close, so the last trade and the payoff coincide. Index series (some
@@ -189,7 +209,7 @@
     const meltShare = pastRef ? (tv > 0.005 ? null : 0)
       : atExpiry ? 1
       : horizonUnknown ? (tv > 0.005 ? null : 0)
-      : tvNow > 1e-9 ? Math.max(0, Math.min(1, (tvNow - Math.max(tvTomorrow, 0)) / tvNow))
+      : tvNow > 1e-9 ? Math.max(0, Math.min(1, (vNow - vTomorrow) / tvNow))
       : tv > 0.005 ? null : 0;
     const dayChange = meltShare == null ? null : -meltShare * tv * 100;
     // Odds need the price-movement horizon to expiry. After the closing exercise reference the price
@@ -210,7 +230,7 @@
       theta: dayChange,                     // $ per contract over the next day, <= 0, |.| <= time value; null = unknown
       thetaPct: dayChange == null ? null : dayChange / (mid * 100),    // share of the quoted premium
       tv: tv * 100, tvShare: Math.min(1, tv / mid),
-      halfLost: tvNow > 1e-6 ? Math.max(0, Math.min(1, (tvNow - tvHalf) / tvNow)) : null,
+      halfLost: tvNow > 1e-6 ? Math.max(0, Math.min(1, (vNow - Math.max(vHalf, exVal(Tm / 2))) / tvNow)) : null,
       toll: live && fin(row.ask) && fin(row.bid) ? (row.ask - row.bid) * 100 : null,
       tollPct: live && fin(row.spread_pct) ? row.spread_pct / 100 : null,
     };
@@ -321,7 +341,7 @@
 
       const grid = el("div", "t-grid", card);
       const metric = (k, v, tone) => { const m = el("div", "t-m", grid); el("div", "t-k", m, k); el("div", "t-v" + (tone ? " " + tone : ""), m, v); };
-      metric(d.market_open === false ? "Cost at last session's quote" : "Cost to enter (indicative)", usd(t.cost));
+      metric(openAt(row, d) === false ? "Cost at last session's quote" : "Cost to enter (indicative)", usd(t.cost));
       metric("Most you can lose", usd(t.maxLoss), "neg");
       metric("Move to break even", sgnPc(t.move));
       metric("Model chance of profit", t.pProfit == null ? "n/a" : pc(t.pProfit));
@@ -342,7 +362,7 @@
       el("span", "", bot, t.tvShare >= 0.995 ? `All ${usd(t.cost)} is time value` : `${usd(t.tv)} of ${usd(t.cost)} is time value`);
       el("span", "", bot, t.toll != null ? `Round-trip toll ${usd(t.toll)} (${pc(t.tollPct, 1)})` : "No live quote: toll unknown");
 
-      if (fin(d.asof)) el("p", "t-snap", card, `Mid of Yahoo's ${d.market_open === false ? "last-session" : "delayed"} quote snapshot from ${etTime(d.asof)}: indicative, not a live price.`);
+      if (fin(snapAt(row, d))) el("p", "t-snap", card, `Mid of a Yahoo ${openAt(row, d) === false ? "last-session" : "delayed"} quote retrieved ${etTime(snapAt(row, d))}. Yahoo doesn't say when the quote itself was made, so its true age is unknown: indicative, not a live price.`);
       for (const line of analogies(row, t, d)) el("p", "analogy t-an", card, line);
     }
     return shown;
