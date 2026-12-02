@@ -19,6 +19,7 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
 
+from market_calendar import equity_option_cutoff, market_open_at
 from scanner_core import (BUCKETS, DIVIDEND_YIELD, MAX_DTE, MODES, RISK_FREE_RATE, TICKER_RE,  # noqa: F401
                           ScanConfig, fetch_chain, format_summary, normalize_ticker, run_scans,
                           validate_settings)
@@ -57,13 +58,11 @@ def _get_chain(ticker: str, min_dte: int, max_dte: int):
     return data, False, now
 
 
-# Index options: the series (read from the contract symbol's root) decides the last trading day.
-# AM-settled series stop trading the business day BEFORE the listed expiry; PM-settled ones trade
-# until 4 p.m. ET on it. A series not listed here is unresolved: no cutoff is claimed.
+# Index options' last trading time depends on the series (AM- or PM-settled) and the index's own
+# exchange hours, which this app does not model: their cutoff is reported as unknown.
 INDEX_ROOTS = {"SPX", "NDX", "RUT", "VIX", "XSP", "DJX", "OEX", "XND", "MRUT", "XEO"}
-AM_SETTLED = {"SPX", "NDX", "RUT", "VIX", "VIXW", "DJX"}
-PM_SETTLED = {"SPXW", "NDXP", "RUTW", "XSP", "MRUT", "XEO", "OEX", "XND"}
-OCC_RE = re.compile(r"^([A-Z]+)\d{6}[CP]\d{8}$")  # root, YYMMDD, C/P, strike x 1000
+OCC_RE = re.compile(r"^([A-Z]+\d?)(\d{6})[CP]\d{8}$")  # root (adjusted series end in a digit), YYMMDD, C/P, strike
+QUOTE_MAX_AGE_MS = 15 * 60 * 1000  # tickets stop showing entry figures this long after the fetch
 
 
 def series_root(symbol) -> str | None:
@@ -74,19 +73,27 @@ def series_root(symbol) -> str | None:
 def trade_end(ticker: str, expiry: str, symbol=None) -> tuple[int | None, bool]:
     """Last moment the contract can trade (epoch ms) and whether that cutoff is known.
 
-    Equity and ETF options: 4 p.m. New York time on the expiry date. Index options: by series,
-    from the contract symbol (AM-settled: 4 p.m. the business day before; PM-settled: 4 p.m. on
-    the expiry date). An index series that can't be resolved returns (None, False).
+    Equity and ETF options: the close of the expiry date's session (4 p.m. ET, 1 p.m. on early-close
+    days; the previous session when the exchange is shut that day). Index options: (None, False).
     """
-    day = pd.Timestamp(expiry)
     if ticker.lstrip("^") in INDEX_ROOTS:
-        root = series_root(symbol)
-        if root in AM_SETTLED:
-            day = day - pd.offsets.BDay(1)
-        elif root not in PM_SETTLED:
-            return None, False
-    end = (day.normalize() + pd.Timedelta(hours=16)).tz_localize("America/New_York")
-    return int(end.timestamp() * 1000), True
+        return None, False
+    return int(equity_option_cutoff(expiry).timestamp() * 1000), True
+
+
+def deliverable_ok(ticker: str, symbol) -> bool:
+    """True only for a standard series: 100 shares (or index cash x 100) per contract.
+
+    An adjusted series (after a split, merger or special dividend) trades under a root such as
+    AAPL1 and delivers something else, so strike +/- premium is not its break-even. Index weeklies
+    and PM series use the index root plus W or P (SPXW, NDXP, RUTW).
+    """
+    root = series_root(symbol)
+    if root is None:
+        return False
+    base = re.sub(r"[^A-Z0-9]", "", ticker.lstrip("^").upper())
+    allowed = {base, base + "W", base + "P"} if ticker.lstrip("^") in INDEX_ROOTS else {base}
+    return root in allowed
 
 
 def _chart_chain(chain) -> tuple[list, list]:
@@ -158,6 +165,7 @@ def scan(
         rec["expiry"] = rec["expiry"].strftime("%Y-%m-%d") if rec["expiry"] is not None else None
         if rec["expiry"]:
             rec["trade_end"], rec["trade_end_known"] = trade_end(ticker, rec["expiry"], rec.get("contractSymbol"))
+        rec["deliverable_ok"] = deliverable_ok(ticker, rec.get("contractSymbol"))
         rows.append({k: _clean(v) for k, v in rec.items()})
 
     return {
@@ -169,6 +177,10 @@ def scan(
         "cached": cached,
         "asof": int(fetched_at * 1000),  # when these quotes were fetched (epoch ms); a cache hit keeps it
         "served_at": int(time.time() * 1000),  # when this response was built: eligibility is judged from here on
+        # Yahoo gives no quote timestamp: these are delayed snapshots, shown as indicative and
+        # withdrawn after QUOTE_MAX_AGE_MS. market_open says whether the session was open at the fetch.
+        "market_open": market_open_at(pd.Timestamp(fetched_at, unit="s", tz="UTC")),
+        "quote_max_age_ms": QUOTE_MAX_AGE_MS,
         "r": RISK_FREE_RATE,
         "q": DIVIDEND_YIELD,
         "config": {**cfg.__dict__, "mode": mode},

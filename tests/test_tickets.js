@@ -267,15 +267,19 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   let clockNow = NOW;
   const openPage = { ...data, asof: NOW, clock: () => clockNow };
   check(T.ticketStatus(atClose, openPage).ok, "before the cutoff: ticket shown");
-  check(T.nextCutoff([atClose, row({ ...timed(5) }), row({})], openPage) === NOW + H, "next cutoff to redraw at");
+  check(T.nextCutoff([atClose, row({ ...timed(5) }), row({})], openPage) === NOW + 15 * 60000, "next redraw: the quotes' 15-minute freshness deadline");
+  check(T.nextCutoff([atClose], { ...data, clock: () => NOW }) === NOW + H, "without a snapshot time, the next redraw is the cutoff");
   clockNow = NOW + H;
   check(!T.ticketStatus(atClose, openPage).ok && T.nextCutoff([atClose], openPage) === null, "page left open across the cutoff: figures withdrawn");
   const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
   check(/nextCutoff\(rows, data\)[\s\S]{0,120}setTimeout\(renderTickets/.test(html), "page schedules a redraw at the next cutoff");
   // REVIEW 5, FINDING 2: an unresolved index series is not suppressed; it says the cutoff is unknown
-  const unknown = row({ dte: 0, trade_end: null, trade_end_known: false });
+  const unknown = row({ dte: 1, trade_end: null, trade_end_known: false });
   const tu = T.ticket(unknown, dataNow);
   check(T.ticketStatus(unknown, dataNow).ok && tu && !tu.byExpiry && tu.hoursLeft === null, "unknown cutoff: ticket shown, no expiry claim");
+  const unknown0 = row({ dte: 0, trade_end: null, trade_end_known: false });
+  check(/last trading time isn't verified/.test(T.ticketStatus(unknown0, dataNow).reason) && T.ticket(unknown0, dataNow) === null,
+        "unknown cutoff on expiry day: not shown as tradable");
   check(T.chips(unknown).some(c => c.text === "Cutoff unknown"), "unknown cutoff chip");
   check(!T.chips(row({ ...timed(5) })).some(c => c.text === "Cutoff unknown"), "no chip when the cutoff is known");
   // 9:30 a.m. scan, expiry tomorrow at 4 p.m.: 30.5 hours left, so NOT all time value goes "by tomorrow"
@@ -306,6 +310,34 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
   const card = (html.match(/cards\.push\(\["IV ÷ RV"[\s\S]*?\]\);/) || [""])[0];
   check(/atm_iv_verified !== true/.test(card) && card.indexOf("Not compared") < card.indexOf("favours buyers"), "IV/RV verdict gated on atm_iv_verified");
+}
+
+// 22. REVIEW 6, FINDING 2 (high): quote snapshots expire; labels say indicative
+{
+  const at = (min) => ({ ...data, asof: NOW, clock: () => NOW + min * 60000 });
+  check(T.ticketStatus(row({}), at(10)).ok, "10-minute-old snapshot still shown");
+  const old = T.ticketStatus(row({}), at(22 * 60));
+  check(!old.ok && /fetched 1320 minutes ago/.test(old.reason) && T.ticket(row({}), at(22 * 60)) === null, `22-hour-old snapshot withheld: ${old.reason}`);
+  check(!T.ticketStatus(row({}), { ...at(16), quote_max_age_ms: 15 * 60000 }).ok, "past the server's freshness limit");
+  const src = fs.readFileSync(path.join(root, "public", "tickets.js"), "utf8");
+  check(/Cost at last session's quote/.test(src) && /Cost to enter \(indicative\)/.test(src) && /indicative, not a live price/.test(src),
+        "cost is labelled indicative, or last session's when the market was closed");
+}
+// 23. REVIEW 6, FINDING 3 (high): adjusted / non-standard deliverables get no payoff figures
+{
+  const adj = row({ type: "put", strike: 5, mid: 4.6, bid: 4.5, ask: 4.7, deliverable_ok: false });
+  const st = T.ticketStatus(adj, data);
+  check(!st.ok && /adjusted or non-standard/.test(st.reason) && T.ticket(adj, data) === null, `adjusted series withheld: ${JSON.stringify(st)}`);
+  check(T.ticketStatus(row({ deliverable_ok: true }), data).ok, "standard series still shown");
+}
+// 24. REVIEW 6, FINDING 4: an index series (no known cutoff, may settle next morning) gets no expiry-melt claim
+{
+  const am = row({ dte: 1, strike: 101, mid: 1.2, trade_end: null, trade_end_known: false });
+  const t = T.ticket(am, dataNow);
+  check(t && !t.byExpiry && t.theta === null && /settlement time isn't known/.test(t.meltWhy), `index last-day melt withheld, not forced to 100%: ${t && t.theta}`);
+  const am5 = T.ticket(row({ dte: 5, strike: 101, mid: 1.2, trade_end: null, trade_end_known: false }), dataNow);
+  check(am5 && am5.theta !== null && am5.theta > -am5.tv + 1e-9, "index series further out: model daily melt still shown");
+  check(!/stops trading within a day/.test(T.stepAnalogy(8, am, dataNow)), "no 'all of it' wording for an index series");
 }
 
 if (fails.length) {

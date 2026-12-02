@@ -40,10 +40,11 @@
   const meltWords = t => `${usd(Math.abs(t.theta))} ${t.byExpiry ? "by expiry" : "a day"}`;
   // Hours from when the quotes were fetched (d.asof) to the contract's last trading moment
   // (row.trade_end, from the API). null when either is missing: no precise timing is claimed then.
-  // Earliest cutoff still ahead among these rows (epoch ms), so the page can re-render then.
+  // Earliest moment ahead at which a ticket changes (a contract's cutoff or the quotes' freshness
+  // deadline), as epoch ms, so the page can re-render then.
   function nextCutoff(rows, d) {
     const now = nowMs(d);
-    let best = null;
+    let best = d && fin(d.asof) && d.asof + FRESH_MS(d) > now ? d.asof + FRESH_MS(d) : null;  // freshness deadline
     for (const r of rows) if (fin(r.trade_end) && r.trade_end > now && (best == null || r.trade_end < best)) best = r.trade_end;
     return best;
   }
@@ -89,10 +90,18 @@
     return "";
   }
 
+  const FRESH_MS = d => (d && fin(d.quote_max_age_ms) ? d.quote_max_age_ms : 15 * 60 * 1000);
+
   function ticketStatus(row, d) {
     const live = row.quote ? row.quote === "live" : (row.bid > 0 && row.ask > 0 && row.ask >= row.bid);
     if (fin(row.trade_end) && nowMs(d) >= row.trade_end)
       return { ok: false, reason: `Trading in this contract ended ${etTime(row.trade_end)}, so the quote can't be dealt any more.` };
+    if (row.deliverable_ok === false)
+      return { ok: false, reason: "This looks like an adjusted or non-standard contract (it may not deliver 100 shares), so cost, break-even and odds can't be worked out the usual way." };
+    if (d && fin(d.asof) && nowMs(d) - d.asof > FRESH_MS(d))
+      return { ok: false, reason: `These quotes were fetched ${Math.round((nowMs(d) - d.asof) / 60000)} minutes ago, so they are too old to show as a cost to enter. Press Fetch & Scan for current prices.` };
+    if (row.trade_end_known === false && row.dte === 0)
+      return { ok: false, reason: "It expires today and this index series' last trading time isn't verified (some stop trading the day before), so it isn't shown as tradable." };
     if (row.quote === "crossed" || row.iv_source === "crossed")
       return { ok: false, reason: "Crossed quote (bid above ask), so there is no tradable price." };
     if (row.iv_source === "rejected")
@@ -132,16 +141,25 @@
     // can never exceed the time value you actually pay for.
     const tvTomorrow = bs(S, K, Math.max(Tm - 1 / 365, 0), r, q, iv, isCall) - intr;
     // If trading ends within the next 24 hours, all quoted time value is gone by then, whatever the
-    // model says (only claimed when the cutoff is known). Otherwise a model mark at or below
+    // model says. Only claimed when the cutoff is known, which is only for equity/ETF options: they
+    // settle on that session's close, so the last trade and the payoff coincide. Index series (some
+    // settle at the NEXT morning's open) have no known cutoff, so their decay is the model's. Otherwise a model mark at or below
     // intrinsic (European value of an American option, or a paired IV that doesn't fit this quote)
     // gives no usable share: melt is unknown.
     const atExpiry = hl != null && hl <= 24;
+    // With a day or less left and no known settlement time (index series: some settle at the next
+    // morning's open), the last-day decay can't be placed in time, so it is withheld.
+    const horizonUnknown = !atExpiry && hl == null && row.trade_end_known === false && row.dte <= 1;
     const meltShare = atExpiry ? 1
+      : horizonUnknown ? (tv > 0.005 ? null : 0)
       : tvNow > 1e-9 ? Math.max(0, Math.min(1, (tvNow - Math.max(tvTomorrow, 0)) / tvNow))
       : tv > 0.005 ? null : 0;
     const dayChange = meltShare == null ? null : -meltShare * tv * 100;
+    const meltWhy = meltShare != null ? "" : horizonUnknown
+      ? "its settlement time isn't known (some index series settle at the next morning's open)"
+      : "the model values it at or below exercise value";
     return {
-      S, K, isCall, mid, T, days: Math.max(row.dte, 0), hoursLeft: hl, byExpiry: atExpiry,
+      S, K, isCall, mid, T, days: Math.max(row.dte, 0), hoursLeft: hl, byExpiry: atExpiry, meltWhy,
       cost: mid * 100, maxLoss: mid * 100, be, move: be / S - 1,
       pProfit: isCall ? pUp : (be > 0 ? 1 - pUp : 0),
       theta: dayChange,                     // $ per contract over the next day, <= 0, |.| <= time value; null = unknown
@@ -254,7 +272,7 @@
 
       const grid = el("div", "t-grid", card);
       const metric = (k, v, tone) => { const m = el("div", "t-m", grid); el("div", "t-k", m, k); el("div", "t-v" + (tone ? " " + tone : ""), m, v); };
-      metric("Cost to enter", usd(t.cost));
+      metric(d.market_open === false ? "Cost at last session's quote" : "Cost to enter (indicative)", usd(t.cost));
       metric("Most you can lose", usd(t.maxLoss), "neg");
       metric("Move to break even", sgnPc(t.move));
       metric("Model chance of profit", pc(t.pProfit));
@@ -263,7 +281,7 @@
       const top = el("div", "t-row", melt);
       el("span", "", top, t.byExpiry ? "Melt by expiry (time decay)" : "Daily melt (time decay)");
       el("span", "", top, t.tv < 0.5 ? "no time value left to melt"
-        : t.theta == null ? "can't be estimated: the model values it at or below exercise value"
+        : t.theta == null ? `can't be estimated: ${t.meltWhy}`
         : t.theta < -0.5 ? `${meltWords(t)} · ${pc(-t.thetaPct, 0)} of price` : "under $1 a day");
       const bar = el("div", "t-bar", melt);
       const fill = el("div", "t-fill" + (row.bucket === "Lotto" ? " hot" : ""), bar);
@@ -274,6 +292,7 @@
       el("span", "", bot, t.tvShare >= 0.995 ? `All ${usd(t.cost)} is time value` : `${usd(t.tv)} of ${usd(t.cost)} is time value`);
       el("span", "", bot, t.toll != null ? `Round-trip toll ${usd(t.toll)} (${pc(t.tollPct, 1)})` : "No live quote: toll unknown");
 
+      if (fin(d.asof)) el("p", "t-snap", card, `Mid of Yahoo's ${d.market_open === false ? "last-session" : "delayed"} quote snapshot from ${etTime(d.asof)}: indicative, not a live price.`);
       for (const line of analogies(row, t, d)) el("p", "analogy t-an", card, line);
     }
     return shown;
@@ -364,7 +383,7 @@
       case 3: return `Analogy: time value is an ice cube. Intrinsic value is the part that doesn't melt; the ${usd(t.tv)} of time value melts to zero by expiry.`;
       case 7: return `Analogy: delta is how tightly you're roped to the stock. At ${Math.abs(row.delta).toFixed(2)} you move about ${Math.round(Math.abs(row.delta) * 100)} cents for every $1 it moves.`;
       case 8: return t.tv < 0.5 ? "Analogy: there is almost no ice left to melt: the price is nearly all intrinsic value."
-        : t.theta == null ? `Analogy: rent on a bet, but the meter can't be read here: the model values this option at or below its exercise value, so it can't say how fast the ${usd(t.tv)} of time value melts.`
+        : t.theta == null ? `Analogy: rent on a bet, but the meter can't be read here: ${t.meltWhy}, so there's no saying how fast the ${usd(t.tv)} of time value melts.`
         : `Analogy: rent on a bet. Holding it one more day costs about ${usd(-t.theta)} per contract of the ${usd(t.tv)} time value you paid, if nothing else changes` +
           (t.byExpiry ? " (it stops trading within a day, so that's all of it)." : ".");
       case 12: {
