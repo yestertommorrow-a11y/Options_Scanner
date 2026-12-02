@@ -19,9 +19,11 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
 
-from market_calendar import equity_option_cutoff, market_open_at
+from market_calendar import (equity_option_cutoff, last_trading_day, market_open_at, option_close,
+                             previous_session, session_close)
 from scanner_core import (BUCKETS, DIVIDEND_YIELD, MAX_DTE, MODES, RISK_FREE_RATE, TICKER_RE,  # noqa: F401
-                          ScanConfig, fetch_chain, format_summary, normalize_ticker, run_scans,
+                          INDEX_ROOTS, ScanConfig, deliverable_ok, fetch_chain, series_root,  # noqa: F401
+                           format_summary, normalize_ticker, run_scans,
                           validate_settings)
 
 app = FastAPI(title="Options Scanner")
@@ -58,42 +60,29 @@ def _get_chain(ticker: str, min_dte: int, max_dte: int):
     return data, False, now
 
 
-# Index options' last trading time depends on the series (AM- or PM-settled) and the index's own
-# exchange hours, which this app does not model: their cutoff is reported as unknown.
-INDEX_ROOTS = {"SPX", "NDX", "RUT", "VIX", "XSP", "DJX", "OEX", "XND", "MRUT", "XEO"}
-OCC_RE = re.compile(r"^([A-Z]+\d?)(\d{6})[CP]\d{8}$")  # root (adjusted series end in a digit), YYMMDD, C/P, strike
 QUOTE_MAX_AGE_MS = 15 * 60 * 1000  # tickets stop showing entry figures this long after the fetch
 
 
-def series_root(symbol) -> str | None:
-    m = OCC_RE.match(str(symbol or "").strip().upper())
-    return m.group(1) if m else None
+def _ms(ts) -> int:
+    return int(ts.timestamp() * 1000)
 
 
-def trade_end(ticker: str, expiry: str, symbol=None) -> tuple[int | None, bool]:
-    """Last moment the contract can trade (epoch ms) and whether that cutoff is known.
+def trade_end(ticker: str, expiry: str, symbol=None) -> dict:
+    """When the contract stops trading and when its payoff is fixed (epoch ms).
 
-    Equity and ETF options: the close of the expiry date's session (4 p.m. ET, 1 p.m. on early-close
-    days; the previous session when the exchange is shut that day). Index options: (None, False).
+    trade_end / trade_end_known: last trading moment. Equity/ETF options: the product's option
+    close on the expiry session (4 p.m. ET, 4:15 for SPY/QQQ/IWM/DIA; 1 p.m. / 1:15 on early-close
+    days; the previous session when the exchange is shut). Index options: unknown (series-specific).
+    trade_end_earliest: for an unknown cutoff, the earliest plausible one (an AM-settled series'
+    last session is the one before expiry), so stale quotes aren't shown as tradable after it.
+    settle_at: when the payoff is fixed (equity/ETF: the underlying's close that day); None if unknown.
     """
-    if ticker.lstrip("^") in INDEX_ROOTS:
-        return None, False
-    return int(equity_option_cutoff(expiry).timestamp() * 1000), True
-
-
-def deliverable_ok(ticker: str, symbol) -> bool:
-    """True only for a standard series: 100 shares (or index cash x 100) per contract.
-
-    An adjusted series (after a split, merger or special dividend) trades under a root such as
-    AAPL1 and delivers something else, so strike +/- premium is not its break-even. Index weeklies
-    and PM series use the index root plus W or P (SPXW, NDXP, RUTW).
-    """
-    root = series_root(symbol)
-    if root is None:
-        return False
-    base = re.sub(r"[^A-Z0-9]", "", ticker.lstrip("^").upper())
-    allowed = {base, base + "W", base + "P"} if ticker.lstrip("^") in INDEX_ROOTS else {base}
-    return root in allowed
+    if ticker.lstrip("^").upper() in INDEX_ROOTS:
+        earliest = session_close(previous_session(last_trading_day(expiry)))
+        return {"trade_end": None, "trade_end_known": False, "trade_end_earliest": _ms(earliest), "settle_at": None}
+    base = ticker.lstrip("^").upper()
+    return {"trade_end": _ms(option_close(expiry, base)), "trade_end_known": True,
+            "trade_end_earliest": None, "settle_at": _ms(equity_option_cutoff(expiry))}
 
 
 def _chart_chain(chain) -> tuple[list, list]:
@@ -164,7 +153,7 @@ def scan(
     for rec in result.reindex(columns=COLUMNS).to_dict("records"):
         rec["expiry"] = rec["expiry"].strftime("%Y-%m-%d") if rec["expiry"] is not None else None
         if rec["expiry"]:
-            rec["trade_end"], rec["trade_end_known"] = trade_end(ticker, rec["expiry"], rec.get("contractSymbol"))
+            rec.update(trade_end(ticker, rec["expiry"], rec.get("contractSymbol")))
         rec["deliverable_ok"] = deliverable_ok(ticker, rec.get("contractSymbol"))
         rows.append({k: _clean(v) for k, v in rec.items()})
 

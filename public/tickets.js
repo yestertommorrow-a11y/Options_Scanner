@@ -45,19 +45,31 @@
   function nextCutoff(rows, d) {
     const now = nowMs(d);
     let best = d && fin(d.asof) && d.asof + FRESH_MS(d) > now ? d.asof + FRESH_MS(d) : null;  // freshness deadline
-    for (const r of rows) if (fin(r.trade_end) && r.trade_end > now && (best == null || r.trade_end < best)) best = r.trade_end;
+    for (const r of rows)
+      for (const t of [r.trade_end, r.trade_end_earliest])
+        if (fin(t) && t > now && (best == null || t < best)) best = t;
     return best;
   }
+  // Hours from the quote snapshot to when the payoff is fixed: settle_at (the underlying's close)
+  // when the API knows it, else the trading cutoff. Decay runs to settlement, not to the last trade.
   function hoursLeft(row, d) {
-    return fin(row.trade_end) && d && fin(d.asof) ? (row.trade_end - d.asof) / 3.6e6 : null;
+    const end = fin(row.settle_at) ? row.settle_at : row.trade_end;
+    return fin(end) && d && fin(d.asof) ? (end - d.asof) / 3.6e6 : null;
   }
   // Is it past the contract's cutoff NOW? Judged against the current time (never earlier than the
   // response time), not the quote snapshot: a cached 3:59 p.m. snapshot served at 4:01 p.m. is
   // already untradable, and an open page crosses the cutoff with no new response. d.clock is a
   // test hook.
+  // Current time for eligibility. The server's response time is advanced by MONOTONIC elapsed time
+  // (performance.now() since the response arrived, d.recv_perf), so a browser clock that is slow
+  // can't keep stale figures up; a fast one only withdraws them earlier (max of the two).
+  const perfNow = () => (typeof performance !== "undefined" && performance.now ? performance.now() : null);
   const nowMs = d => {
-    const c = d && typeof d.clock === "function" ? d.clock() : Date.now();
-    return Math.max(c, d && fin(d.served_at) ? d.served_at : -Infinity);
+    if (d && typeof d.clock === "function") return d.clock();  // test hook
+    const wall = Date.now(), p = perfNow();
+    const server = d && fin(d.served_at) && fin(d.recv_perf) && p != null ? d.served_at + (p - d.recv_perf)
+      : d && fin(d.served_at) ? d.served_at : -Infinity;
+    return Math.max(wall, server);
   };
   const etTime = ms => new Date(ms).toLocaleString("en-US", { timeZone: "America/New_York", weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) + " ET";
   function el(tag, cls, parent, text) {
@@ -100,8 +112,10 @@
       return { ok: false, reason: "This looks like an adjusted or non-standard contract (it may not deliver 100 shares), so cost, break-even and odds can't be worked out the usual way." };
     if (d && fin(d.asof) && nowMs(d) - d.asof > FRESH_MS(d))
       return { ok: false, reason: `These quotes were fetched ${Math.round((nowMs(d) - d.asof) / 60000)} minutes ago, so they are too old to show as a cost to enter. Press Fetch & Scan for current prices.` };
-    if (row.trade_end_known === false && row.dte === 0)
-      return { ok: false, reason: "It expires today and this index series' last trading time isn't verified (some stop trading the day before), so it isn't shown as tradable." };
+    if (row.trade_end_known === false && fin(row.trade_end_earliest) && nowMs(d) >= row.trade_end_earliest)
+      return { ok: false, reason: `This index series may have stopped trading ${etTime(row.trade_end_earliest)} (series settled at the next morning's open stop the session before), and its exact cutoff isn't verified, so it isn't shown as tradable.` };
+    if (row.trade_end_known === false && !fin(row.trade_end_earliest) && row.dte <= 1)
+      return { ok: false, reason: "It expires within a day and this index series' last trading time isn't verified (some stop trading the day before), so it isn't shown as tradable." };
     if (row.quote === "crossed" || row.iv_source === "crossed")
       return { ok: false, reason: "Crossed quote (bid above ask), so there is no tradable price." };
     if (row.iv_source === "rejected")
@@ -399,5 +413,5 @@
     }
   }
 
-  window.ScanTickets = { render, nextCutoff, weather, presetText, sameSettings, appliedText, stepAnalogy, PRESETS, APPLIES, ticket, ticketStatus, chips, analogies };
+  window.ScanTickets = { render, nextCutoff, now: nowMs, weather, presetText, sameSettings, appliedText, stepAnalogy, PRESETS, APPLIES, ticket, ticketStatus, chips, analogies };
 })();

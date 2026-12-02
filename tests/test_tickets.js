@@ -262,8 +262,19 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   const atClose = row({ dte: 0, ...timed(1) });                     // cutoff 11:00 a.m.
   const cachedAfter = { ...data, asof: NOW, clock: () => NOW + 2 * H }; // 10:00 snapshot shown at 12:00
   check(!T.ticketStatus(atClose, cachedAfter).ok && T.ticket(atClose, cachedAfter) === null, "cached snapshot served after the cutoff: no ticket");
-  check(!T.ticketStatus(atClose, { ...data, asof: NOW, served_at: NOW + 2 * H, clock: () => NOW }).ok,
-        "a client clock behind the server's response time still sees the cutoff");
+  // REVIEW 7, FINDING 5: a slow browser clock can't extend eligibility (server time + monotonic elapsed)
+  {
+    let wall = NOW - 30 * 60000, perf = 1000;             // browser clock 30 minutes slow
+    class SlowDate extends Date { static now() { return wall; } }
+    const sb = { window: {}, Math, isFinite, Number, String, JSON, Date: SlowDate, performance: { now: () => perf } };
+    vm.runInNewContext(fs.readFileSync(path.join(root, "public", "tickets.js"), "utf8"), sb);
+    const T2 = sb.window.ScanTickets;
+    const resp = { ...data, asof: NOW + 55 * 60000, served_at: NOW + 55 * 60000, recv_perf: 1000 };  // received 5 min before an 11:00 cutoff
+    check(T2.ticketStatus(atClose, resp).ok, "before the cutoff (server time)");
+    perf += 6 * 60000; wall += 6 * 60000;                  // 6 minutes pass on both clocks
+    check(!T2.ticketStatus(atClose, resp).ok, "slow wall clock: cutoff still applies on server-anchored time");
+    check(near(T2.now(resp), NOW + 61 * 60000, 1), "now = served_at + monotonic elapsed");
+  }
   let clockNow = NOW;
   const openPage = { ...data, asof: NOW, clock: () => clockNow };
   check(T.ticketStatus(atClose, openPage).ok, "before the cutoff: ticket shown");
@@ -272,14 +283,23 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   clockNow = NOW + H;
   check(!T.ticketStatus(atClose, openPage).ok && T.nextCutoff([atClose], openPage) === null, "page left open across the cutoff: figures withdrawn");
   const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
-  check(/nextCutoff\(rows, data\)[\s\S]{0,120}setTimeout\(renderTickets/.test(html), "page schedules a redraw at the next cutoff");
+  check(/nextCutoff\(rows, data\)[\s\S]{0,300}setTimeout\(renderTickets, [^;]*ScanTickets\.now\(data\)/.test(html),
+        "page schedules the redraw on the same server-anchored clock");
+  check(/d\.recv_perf = performance\.now\(\)/.test(html), "response arrival is anchored with performance.now()");
   // REVIEW 5, FINDING 2: an unresolved index series is not suppressed; it says the cutoff is unknown
-  const unknown = row({ dte: 1, trade_end: null, trade_end_known: false });
+  const unknown = row({ dte: 1, trade_end: null, trade_end_known: false, trade_end_earliest: NOW + 5 * H });
   const tu = T.ticket(unknown, dataNow);
   check(T.ticketStatus(unknown, dataNow).ok && tu && !tu.byExpiry && tu.hoursLeft === null, "unknown cutoff: ticket shown, no expiry claim");
   const unknown0 = row({ dte: 0, trade_end: null, trade_end_known: false });
   check(/last trading time isn't verified/.test(T.ticketStatus(unknown0, dataNow).reason) && T.ticket(unknown0, dataNow) === null,
         "unknown cutoff on expiry day: not shown as tradable");
+  // REVIEW 7, FINDING 3: AM-settled index after its possible final session (Thu 5:05 p.m., Friday expiry)
+  const amFri = row({ dte: 1, trade_end: null, trade_end_known: false, trade_end_earliest: NOW + 6 * H });  // Thu 4 p.m.
+  const thu505 = { ...data, asof: NOW + 7 * H + 5 * 60000, clock: () => NOW + 7 * H + 5 * 60000 };
+  const sAm = T.ticketStatus(amFri, thu505);
+  check(!sAm.ok && /may have stopped trading/.test(sAm.reason) && T.ticket(amFri, thu505) === null, `index after its earliest cutoff: ${JSON.stringify(sAm)}`);
+  check(T.ticketStatus(amFri, { ...data, asof: NOW, clock: () => NOW }).ok, "index before its earliest cutoff: shown");
+  check(T.nextCutoff([amFri], { ...data, clock: () => NOW }) === NOW + 6 * H, "redraw at the earliest plausible cutoff");
   check(T.chips(unknown).some(c => c.text === "Cutoff unknown"), "unknown cutoff chip");
   check(!T.chips(row({ ...timed(5) })).some(c => c.text === "Cutoff unknown"), "no chip when the cutoff is known");
   // 9:30 a.m. scan, expiry tomorrow at 4 p.m.: 30.5 hours left, so NOT all time value goes "by tomorrow"
@@ -332,12 +352,23 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
 }
 // 24. REVIEW 6, FINDING 4: an index series (no known cutoff, may settle next morning) gets no expiry-melt claim
 {
-  const am = row({ dte: 1, strike: 101, mid: 1.2, trade_end: null, trade_end_known: false });
+  const am = row({ dte: 1, strike: 101, mid: 1.2, trade_end: null, trade_end_known: false, trade_end_earliest: NOW + 5 * H });
   const t = T.ticket(am, dataNow);
   check(t && !t.byExpiry && t.theta === null && /settlement time isn't known/.test(t.meltWhy), `index last-day melt withheld, not forced to 100%: ${t && t.theta}`);
-  const am5 = T.ticket(row({ dte: 5, strike: 101, mid: 1.2, trade_end: null, trade_end_known: false }), dataNow);
+  const am5 = T.ticket(row({ dte: 5, strike: 101, mid: 1.2, trade_end: null, trade_end_known: false, trade_end_earliest: NOW + 90 * H }), dataNow);
+  // equity: decay runs to settlement (the 4 p.m. close), not to the 4:15 option close
+  const spy = T.ticket(row({ dte: 0, strike: 101, mid: 1.2, trade_end: NOW + 6.25 * H, settle_at: NOW + 6 * H }), dataNow);
+  check(spy && near(spy.hoursLeft, 6), "hours to settlement use settle_at");
   check(am5 && am5.theta !== null && am5.theta > -am5.tv + 1e-9, "index series further out: model daily melt still shown");
   check(!/stops trading within a day/.test(T.stepAnalogy(8, am, dataNow)), "no 'all of it' wording for an index series");
+}
+
+// 25. REVIEW 7, FINDING 2 (high): the worked example refuses adjusted / unverified series
+{
+  const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
+  const sw = (html.match(/function showWorking\(r\) \{[\s\S]{0,700}/) || [""])[0];
+  check(/if \(r\.deliverable_ok === false\)/.test(sw) && /return;/.test(sw) && sw.indexOf("deliverable_ok") < sw.indexOf("const S ="),
+        "showWorking checks the deliverable before any standard-contract formula");
 }
 
 if (fails.length) {

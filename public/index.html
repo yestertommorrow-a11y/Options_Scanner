@@ -507,7 +507,8 @@ function renderTickets() {
   if (!data || !rows.length) { $("ticketBox").hidden = true; return; }
   // When a listed contract stops trading while the page is open, redraw so its figures are withheld.
   const next = ScanTickets.nextCutoff(rows, data);
-  if (next != null) cutoffTimer = setTimeout(renderTickets, Math.min(next - Date.now() + 1000, 2 ** 31 - 1));
+  // Delay measured on the same server-anchored, monotonic clock the eligibility checks use.
+  if (next != null) cutoffTimer = setTimeout(renderTickets, Math.min(Math.max(next - ScanTickets.now(data), 0) + 1000, 2 ** 31 - 1));
   const shown = ScanTickets.render($("tickets"), data, rows, { limit: ticketLimit, selected, onPick: pickRow });
   $("ticketBox").hidden = shown === 0;
   const more = rows.length > shown && shown >= ticketLimit;
@@ -665,6 +666,15 @@ function renderSummary(t, s) {
 
 // ---------- per-contract working ----------
 function showWorking(r) {
+  // Adjusted or unverified series: no standard-contract formulas (100 shares, strike ± premium).
+  if (r.deliverable_ok === false) {
+    $("workTitle").textContent = `No worked example: ${data.ticker} ${r.expiry} $${f(r.strike)} ${r.type}`;
+    $("workHint").textContent = "This looks like an adjusted or non-standard contract: it may not deliver 100 shares, so the usual payoff, break-even and model formulas don't apply to it.";
+    $("contractCharts").textContent = "";
+    $("steps").innerHTML = "";
+    $("workBox").hidden = false;
+    return;
+  }
   const S = r.spot_used ?? data.summary.spot, rr = data.r, q = data.q, cfg = data.config;
   const isCall = r.type === "call", K = r.strike, s = r.iv;
   const T = Math.max(r.dte, 0.5) / 365, sq = Math.sqrt(T);
@@ -846,6 +856,7 @@ form.addEventListener("submit", async e => {
       const x = d.detail;
       throw new Error(typeof x === "string" ? x : Array.isArray(x) ? x.map(fieldError).join(" ") : `Request failed (${res.status}).`);
     }
+    d.recv_perf = performance.now();  // anchors the server time for cutoff and freshness checks
     data = d; rows = d.rows; sortKey = null; selected = null; ticketLimit = 6;
     showPreset();  // compare the form with the settings this response was scanned with
     renderSummary(d.ticker, d.summary);

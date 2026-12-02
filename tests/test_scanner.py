@@ -259,6 +259,29 @@ def test_edge_cases():
     check(t.tzinfo is None and t == t.normalize(), "market_today not a naive date")
 
 
+def test_standard_only():
+    """REVIEW 7, FINDING 1: adjusted series are dropped BEFORE parity / paired IV / smile."""
+    raw = synthetic_chain(0, 100.0)
+    exp = pd.to_datetime(raw["expiry"]).dt.strftime("%y%m%d")
+    raw["contractSymbol"] = ("TEST" + exp + raw["type"].str[0].str.upper()
+                             + (raw["strike"] * 1000).round().astype(int).astype(str).str.zfill(8))
+    adj = raw[(raw["type"] == "put")].head(5).copy()
+    adj["contractSymbol"] = "TEST1" + adj["contractSymbol"].str[4:]
+    adj[["bid", "ask", "lastPrice"]] = adj[["bid", "ask", "lastPrice"]] + 12.0  # an adjusted put priced far off
+    mixed = pd.concat([raw, adj], ignore_index=True)
+    kept, dropped = sc.standard_only(mixed, "TEST")
+    check(dropped == len(adj) and len(kept) == len(raw) and not kept["contractSymbol"].str.startswith("TEST1").any(),
+          f"standard_only dropped {dropped}")
+    a = sc.prepare_chain(kept, 100.0, TODAY)
+    b = sc.prepare_chain(raw, 100.0, TODAY)
+    check(np.allclose(a["spot_used"].to_numpy(), b["spot_used"].to_numpy()), "adjusted quotes don't move the parity spot")
+    check(sc.deliverable_ok("BRK-B", "BRKB261218C00500000") and sc.deliverable_ok("^SPX", "SPXW261202C05000000")
+          and not sc.deliverable_ok("AAPL", "AAPL1261218C00200000") and not sc.deliverable_ok("SPY", None),
+          "deliverable classification")
+    nosym, n = sc.standard_only(raw.drop(columns="contractSymbol"), "TEST")
+    check(n == 0 and len(nosym) == len(raw), "no symbol column: rows kept (flagged unverified by the API)")
+
+
 def test_summary(chain: pd.DataFrame, spot: float):
     closes = pd.Series(100 * np.exp(np.cumsum(np.random.default_rng(5).normal(0, 0.01, 60))))
     s = sc.summarize(chain, spot, closes)
@@ -650,6 +673,7 @@ if __name__ == "__main__":
     test_fetch_partial()
     test_inputs_and_caps()
     test_implied_vol()
+    test_standard_only()
     test_tkinter_tab(sc.prepare_chain(synthetic_chain(9), 100.0, TODAY))
     for seed in range(5):
         spot = [100.0, 722.29, 15.5, 2500.0, 48.0][seed]

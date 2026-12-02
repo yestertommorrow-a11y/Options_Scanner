@@ -192,6 +192,39 @@ def pick_expiries(expiries: list, max_expiries: int) -> list:
     return [expiries[i] for i in sorted(keep)]
 
 
+# Contract series: a standard series trades under the underlying's own root (index weeklies and
+# PM series add W or P: SPXW, NDXP, RUTW). An adjusted series (after a split, merger or special
+# dividend) trades under a root such as AAPL1 and may not deliver 100 shares, so it must never be
+# priced, paired or averaged together with standard contracts.
+INDEX_ROOTS = {"SPX", "NDX", "RUT", "VIX", "XSP", "DJX", "OEX", "XND", "MRUT", "XEO"}
+OCC_RE = re.compile(r"^([A-Z]+\d?)(\d{6})[CP]\d{8}$")  # root (adjusted series end in a digit), YYMMDD, C/P, strike
+
+
+def series_root(symbol) -> str | None:
+    m = OCC_RE.match(str(symbol or "").strip().upper())
+    return m.group(1) if m else None
+
+
+def deliverable_ok(ticker: str, symbol) -> bool:
+    """True only for a standard series (100 shares, or index cash x 100, per contract)."""
+    root = series_root(symbol)
+    if root is None:
+        return False
+    base = re.sub(r"[^A-Z0-9]", "", ticker.lstrip("^").upper())
+    allowed = {base, base + "W", base + "P"} if ticker.lstrip("^").upper() in INDEX_ROOTS else {base}
+    return root in allowed
+
+
+def standard_only(raw: pd.DataFrame, ticker: str) -> tuple[pd.DataFrame, int]:
+    """Drop adjusted / unverifiable series before any pricing step (parity spot, paired IV,
+    smile). Returns (kept rows, number dropped). Without a contractSymbol column nothing can be
+    checked, so rows are kept and the API flags them unverified."""
+    if "contractSymbol" not in raw:
+        return raw, 0
+    ok = raw["contractSymbol"].map(lambda s: deliverable_ok(ticker, s)).astype(bool)
+    return raw[ok].reset_index(drop=True), int((~ok).sum())
+
+
 def fetch_chain(ticker: str, min_dte: int, max_dte: int, max_expiries: int = 12):
     """Fetch option chains from yfinance. Returns (spot, chain, summary)."""
     import yfinance as yf  # lazy import so the logic layer is testable offline
@@ -240,10 +273,14 @@ def fetch_chain(ticker: str, min_dte: int, max_dte: int, max_expiries: int = 12)
     if not frames:
         raise ValueError(f"Yahoo returned no option data for '{ticker}' between {min_dte} and {max_dte} DTE.")
     raw = pd.concat(frames, ignore_index=True)
+    raw, dropped = standard_only(raw, ticker)
+    if raw.empty:
+        raise ValueError(f"Yahoo returned only adjusted or non-standard contracts for '{ticker}'.")
 
     chain = prepare_chain(raw, spot, today)
     summary = summarize(chain, spot, hist["Close"])
     summary.update(coverage(chain, returned, len(in_window)))
+    summary["nonstandard_dropped"] = dropped
     return spot, chain, summary
 
 
