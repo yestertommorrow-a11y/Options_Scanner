@@ -364,6 +364,8 @@
     // 2. IV vs realised volatility (the ratio is undefined when the stock has not moved: RV = 0)
     if (s.rv20 != null) {
       const ratio = s.iv_rv != null && isFinite(s.iv_rv) ? s.iv_rv : null;
+      // Same gate as the weather banner and the IV ÷ RV card (fresh, open-session, verified quotes).
+      const read = window.ScanTickets && ScanTickets.marketRead ? ScanTickets.marketRead(s, d) : { ok: false, why: "the freshness check is unavailable" };
       const rvHost = htmlEl("div", "", grid);
       safe(rvHost, "What options expect vs what actually happened", () => barChart(rvHost, {
         title: "What options expect vs what actually happened",
@@ -372,7 +374,9 @@
         series: [{ name: "Volatility", color: C1, vals: [s.atm_iv * 100, s.rv20 * 100] }],
         fmtY: v => v.toFixed(1).replace(".0", "") + "%", yTitle: "Annualised volatility", valueLabels: true,
         tip: i => ({ header: i ? "Realised volatility" : "Implied volatility", rows: [{ value: pc(i ? s.rv20 : s.atm_iv), label: i ? "actual movement, annualised" : "movement priced into options" }] }),
-        caption: ratio == null
+        caption: !read.ok
+          ? `Options are priced for ${pc(s.atm_iv)} a year of movement and the stock has moved ${pc(s.rv20)}. Not compared now: ${read.why}.`
+          : ratio == null
           ? `Options are priced for ${pc(s.atm_iv)} a year of movement, but the stock's closing price has not changed over the last 20 days, so realised volatility is 0 and the IV ÷ RV ratio is undefined.`
           : ratio > 1
           ? `Options are priced for ${pc(s.atm_iv)} a year of movement, but the stock has actually moved ${pc(s.rv20)}. Buyers are paying for more movement than recently seen; if calm continues, time decay works for option sellers.`

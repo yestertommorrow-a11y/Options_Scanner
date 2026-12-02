@@ -36,7 +36,7 @@ const H = 3.6e6;                                      // one hour in ms
 const data = { ticker: "TEST", r: 0.045, q: 0.0, summary: { spot: 100 }, asof: NOW, clock: () => NOW };
 const timed = (hours, known = true) => ({ trade_end: NOW + hours * H, trade_end_known: known });
 // market weather with a current validity window (the API's valid_until), on the pinned clock
-const W = (s, analogyOn) => T.weather({ valid_until: NOW + H, ...s }, analogyOn, data);
+const W = (s, analogyOn) => T.weather({ valid_until: NOW + H, market_open: true, ...s }, analogyOn, data);
 const dataNow = { ...data, asof: NOW, clock: () => NOW };   // clock pinned: real time is past these cutoffs
 const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, dte: 30, spot_used: 100, spot_source: "parity",
   bid: 1.95, ask: 2.05, last: 2, quote: "live", iv_source: "mid", spread_pct: 5, signal: "UOA 2.0x", bucket: "Sensible",
@@ -344,7 +344,9 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
 {
   const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
   const card = (html.match(/cards\.push\(\["IV ÷ RV"[\s\S]*?\]\);/) || [""])[0];
-  check(/atm_iv_verified !== true/.test(card) && card.indexOf("Not compared") < card.indexOf("favours buyers"), "IV/RV verdict gated on atm_iv_verified");
+  check(/marketRead\(s, data\)/.test(card) && card.indexOf("Not compared") < card.indexOf("favours buyers"), "IV/RV verdict gated on the shared market-read gate");
+  check(T.marketRead({ valid_until: NOW + H, market_open: true, atm_iv_verified: false, spot_source: "quote" }, data).ok === false,
+        "the gate includes ATM IV verification");
 }
 
 // 22. REVIEW 6, FINDING 2 (high): quote snapshots expire; labels say indicative
@@ -488,7 +490,7 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
 }
 // 34. REVIEW 11, FINDING 3: market weather and the IV ÷ RV verdict expire with their quotes
 {
-  const s = { atm_iv: 0.25, rv20: 0.32, iv_rv: 0.78, atm_iv_verified: true, asof: NOW };
+  const s = { atm_iv: 0.25, rv20: 0.32, iv_rv: 0.78, atm_iv_verified: true, asof: NOW, market_open: true };
   check(/umbrellas look cheap/.test(T.weather({ ...s, valid_until: NOW + 15 * 60000 }, true, data).text), "current read shown");
   const stale = T.weather({ ...s, valid_until: NOW + 15 * 60000 }, true, { ...data, clock: () => NOW + 16 * 60000 });
   check(stale.tone === "neutral" && /no longer current/.test(stale.text) && !/cheap/.test(stale.text), `stale read withdrawn: ${stale.text}`);
@@ -498,7 +500,7 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   const fn = (html.match(/function refreshTimed\(\) \{[\s\S]*?\n\}/) || [""])[0];
   check(/renderSummary\(/.test(fn), "timer redraws the summary (weather and IV ÷ RV card)");
   const card = (html.match(/cards\.push\(\["IV ÷ RV"[\s\S]*?\]\);/) || [""])[0];
-  check(/summaryCurrent\(s, data\)/.test(card) && card.indexOf("summaryCurrent") < card.indexOf("favours buyers"), "IV ÷ RV verdict gated on freshness");
+  check(/marketRead\(s, data\)/.test(card) && card.indexOf("marketRead") < card.indexOf("favours buyers"), "IV ÷ RV verdict gated on freshness");
 }
 
 // 35. REVIEW 12: zero-match timer, unverified worked example, European step 3
@@ -519,6 +521,24 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   const Ty = 0.5 / 365, base = 6100 * Math.exp(-0.045 * Ty) - 6000;
   const t = T.ticket(eu, d6k);
   check(t && near(t.tv, Math.max(99.85 - base, 0) * 100, 1e-6), `ticket time value ${t && t.tv} = (mid - discounted baseline) x 100`);
+}
+
+// 36. REVIEW 13: one gate for banner, card and chart; closed-session snapshots give no verdict
+{
+  // closed session (a Saturday fetch): verified, fresh, but the last session's prices
+  const sat = { atm_iv: 0.2, rv20: 0.3, iv_rv: 0.67, atm_iv_verified: true, asof: NOW, valid_until: NOW + 15 * 60000, market_open: false };
+  const w = T.weather(sat, true, data);
+  check(w.tone === "neutral" && /market was closed/.test(w.text) && !/cheap/.test(w.text), `closed-session weather: ${w.text}`);
+  check(!T.marketRead(sat, data).ok && T.marketRead({ ...sat, market_open: true }, data).ok, "gate: closed vs open session");
+  check(/didn't say whether the market was open/.test(T.weather({ ...sat, market_open: undefined }, true, data).text), "no session flag: no verdict");
+  // the chart's caption uses the same gate (charts.js loaded with tickets.js in one sandbox)
+  const charts = fs.readFileSync(path.join(root, "public", "charts.js"), "utf8");
+  check(/ScanTickets\.marketRead\(s, d\)/.test(charts) && /caption: !read\.ok/.test(charts), "IV vs RV chart caption gated by marketRead");
+  const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
+  check(/marketGateDrawn !== gate/.test(html) && /querySelectorAll\("select"\)\]\.map\(x => x\.value\)/.test(html),
+        "charts redraw when the gate changes, keeping the selected expiry");
+  check(/<script src="charts\.js\?v=\w+"><\/script>/.test(html) && /<script src="tickets\.js\?v=\w+"><\/script>/.test(html),
+        "script links carry a version tag, so a new page never runs cached older scripts");
 }
 
 if (fails.length) {

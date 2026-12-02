@@ -385,6 +385,20 @@
     if (!s || !fin(s.valid_until)) return { ok: false, why: "the server didn't say when these quotes were retrieved" };
     if (nowMs(d) >= s.valid_until)
       return { ok: false, why: `the quotes behind it were retrieved ${fin(s.asof) ? etTime(s.asof) : "earlier"} and are no longer current` };
+    if (s.market_open === false)
+      return { ok: false, why: `the quotes were retrieved ${fin(s.asof) ? etTime(s.asof) : ""} while the market was closed, so they are the last session's prices, not today's market` };
+    if (s.market_open !== true) return { ok: false, why: "the server didn't say whether the market was open when these quotes were retrieved" };
+    return { ok: true, why: "" };
+  }
+  // The single gate for every cheap/expensive verdict (weather banner, IV ÷ RV card, IV vs RV chart):
+  // current quotes from an open session AND a verified ATM IV.
+  function marketRead(s, d) {
+    const cur = summaryCurrent(s, d);
+    if (!cur.ok) return cur;
+    if (s.atm_iv_verified !== true)
+      return { ok: false, why: s.spot_source === "quote"
+        ? "the ATM IV was solved against a stock price the option quotes didn't confirm"
+        : "the ATM IV isn't backed by live two-sided quotes (part of it is Yahoo's estimate)" };
     return { ok: true, why: "" };
   }
 
@@ -492,5 +506,5 @@
     }
   }
 
-  window.ScanTickets = { render, nextCutoff, now: nowMs, summaryCurrent, weather, presetText, sameSettings, appliedText, stepAnalogy, PRESETS, APPLIES, ticket, ticketStatus, chips, analogies };
+  window.ScanTickets = { render, nextCutoff, now: nowMs, summaryCurrent, marketRead, weather, presetText, sameSettings, appliedText, stepAnalogy, PRESETS, APPLIES, ticket, ticketStatus, chips, analogies };
 })();

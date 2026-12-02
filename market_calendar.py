@@ -8,6 +8,8 @@ the series (AM- or PM-settled) and its own exchange hours, so callers treat them
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import pandas as pd
 from pandas.tseries.holiday import (AbstractHolidayCalendar, GoodFriday, Holiday, USLaborDay,
                                     USMartinLutherKingJr, USMemorialDay, USPresidentsDay,
@@ -42,9 +44,21 @@ def _day(d) -> pd.Timestamp:
     return pd.Timestamp(d).tz_localize(None).normalize() if pd.Timestamp(d).tzinfo else pd.Timestamp(d).normalize()
 
 
+@lru_cache(maxsize=64)
+def _holidays_in(year: int) -> frozenset:
+    """All NYSE holidays in one year, computed once (pandas rebuilds its rule cache whenever the
+    requested range changes, which per-day lookups across many expiries would do constantly)."""
+    return frozenset(_CAL.holidays(pd.Timestamp(year, 1, 1), pd.Timestamp(year, 12, 31)))
+
+
+@lru_cache(maxsize=64)
+def _thanksgiving(year: int) -> pd.Timestamp:
+    return USThanksgivingDay.dates(pd.Timestamp(year, 1, 1), pd.Timestamp(year, 12, 31))[0]
+
+
 def is_holiday(d) -> bool:
     day = _day(d)
-    return bool(len(_CAL.holidays(day, day)))
+    return day in _holidays_in(day.year)
 
 
 def is_trading_day(d) -> bool:
@@ -59,8 +73,7 @@ def is_early_close(d) -> bool:
         return False
     if (day.month, day.day) in ((7, 3), (12, 24)):
         return True
-    thanksgiving = USThanksgivingDay.dates(pd.Timestamp(day.year, 1, 1), pd.Timestamp(day.year, 12, 31))
-    return len(thanksgiving) > 0 and day == thanksgiving[0] + pd.Timedelta(days=1)
+    return day == _thanksgiving(day.year) + pd.Timedelta(days=1)
 
 
 def session_close(d) -> pd.Timestamp:

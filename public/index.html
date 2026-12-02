@@ -298,8 +298,9 @@
     market price with Black-Scholes at the IV a smooth smile, fitted through the expiry's out-of-the-money quotes, gives at
     that strike: it means "rich or cheap versus the options around it", not risk-free profit.</p>
 </main>
-<script src="charts.js"></script>
-<script src="tickets.js"></script>
+<!-- Version tags: a new page must never run with cached older scripts (their safety gates differ). -->
+<script src="charts.js?v=13"></script>
+<script src="tickets.js?v=13"></script>
 <script>
 // ---------- static text ----------
 const MODES = [
@@ -439,7 +440,7 @@ function d12(S, K, T, r, q, s) {
 // ---------- page ----------
 const $ = id => document.getElementById(id);
 const form = $("f");
-let marketDrawnFor = null;
+let marketDrawnFor = null, marketGateDrawn = null;
 let rows = [], data = null, sortKey = null, sortDesc = true, selected = null;
 
 function applyView() {
@@ -655,12 +656,8 @@ function renderSummary(t, s) {
   }
   if (s.iv_rv != null) {
     cards.push(["IV ÷ RV", f(s.iv_rv),
-      !ScanTickets.summaryCurrent(s, data).ok
-        ? `Not compared now: ${ScanTickets.summaryCurrent(s, data).why}.`
-      : s.atm_iv_verified !== true
-        ? (s.spot_source === "quote"
-            ? "Not compared: the ATM IV was solved against a stock price the option quotes didn't confirm, so this ratio may reflect a stale price rather than option prices."
-            : "Not compared: the ATM IV isn't backed by live two-sided quotes (part of it is Yahoo's estimate), so this ratio says nothing reliable about option prices.")
+      !ScanTickets.marketRead(s, data).ok
+        ? `Not compared now: ${ScanTickets.marketRead(s, data).why}.`
       : s.iv_rv > 1 ? "Options are priced for more movement than has recently happened: option buyers pay up, and time decay tends to favour sellers."
                   : "Options are priced for less movement than has recently happened: options look cheap versus recent moves, which favours buyers if that movement continues.",
       `ATM IV ÷ RV = ${f(s.atm_iv, 4)} ÷ ${f(s.rv20, 4)} = ${f(s.iv_rv)}`]);
@@ -670,9 +667,18 @@ function renderSummary(t, s) {
     `<div class="card"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div><p>${esc(p)}</p>${c ? `<div class="calc">${esc(c)}</div>` : ""}</div>`).join("");
   $("sumBox").hidden = false;
   renderWeather();
-  if (marketDrawnFor !== data) {  // keep the chosen chart expiry when only the view changes
-    marketDrawnFor = data;
-    try { ScanCharts.market($("marketCharts"), data); } catch (err) { console.error(err); $("marketCharts").textContent = ""; }
+  // Redraw the market charts for new data, or when the market-read gate changes (quotes expire),
+  // keeping the chosen chart expiry and type.
+  const gate = ScanTickets.marketRead(data.summary, data).ok;
+  if (marketDrawnFor !== data || marketGateDrawn !== gate) {
+    const keep = marketDrawnFor === data ? [...$("marketCharts").querySelectorAll("select")].map(x => x.value) : null;
+    marketDrawnFor = data; marketGateDrawn = gate;
+    try {
+      ScanCharts.market($("marketCharts"), data);
+      if (keep) [...$("marketCharts").querySelectorAll("select")].forEach((x, i) => {
+        if (keep[i] != null && x.value !== keep[i]) { x.value = keep[i]; x.dispatchEvent(new Event("change")); }
+      });
+    } catch (err) { console.error(err); $("marketCharts").textContent = ""; }
   }
 }
 

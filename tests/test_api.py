@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -197,6 +198,18 @@ def run():
         check(w["asof"] == int(t0 * 1000) and w["valid_until"] == ny("2026-12-04 16:00"), f"summary window ends at the cutoff: {w}")
         w2 = main._summary_window("AAPL", {"expiry": "2026-12-11", "fetched_at": t0}, t0 + 60)
         check(w2["valid_until"] == int(t0 * 1000) + 15 * 60000, "otherwise 15 minutes after retrieval")
+        # REVIEW 13: the summary's own session state; a Saturday retrieval is a closed session
+        sat = pd.Timestamp("2026-12-05 11:00", tz="America/New_York").timestamp()
+        check(w["market_open"] is True and main._summary_window("AAPL", {"expiry": "2026-12-11", "fetched_at": sat}, sat)["market_open"] is False,
+              "summary market_open follows its own retrieval time")
+        # REVIEW 13: cutoffs are memoized per expiry and settlement kind, holidays per year
+        main._schedule.cache_clear()
+        t1 = time.perf_counter()
+        for i in range(5000):
+            main.trade_end("^SPX", ("2026-12-18", "2027-01-15", "2026-12-04")[i % 3], ("SPXW261218C05000000", "SPX261218C05000000")[i % 2])
+        dt = time.perf_counter() - t1
+        info = main._schedule.cache_info()
+        check(info.misses <= 6 and info.hits >= 4990 and dt < 1.0, f"5000 cutoffs: {dt:.3f}s, {info}")
         check(isinstance(b.get("summary", {}).get("valid_until"), int) or st != 200, "every response's summary has a validity window")
 
         # flat price history: RV 0, ratio omitted, still a valid 200

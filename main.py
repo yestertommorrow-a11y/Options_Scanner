@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 import re
 import time
+from functools import lru_cache
 from pathlib import Path
 
 import pandas as pd
@@ -19,7 +20,7 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
 
-from market_calendar import (equity_option_cutoff, last_trading_day, market_open_at, option_close_latest,
+from market_calendar import (LATE_CLOSE, equity_option_cutoff, last_trading_day, market_open_at,
                              previous_session, session_close)
 from scanner_core import (BUCKETS, DIVIDEND_YIELD, MAX_DTE, MODES, RISK_FREE_RATE, TICKER_RE,  # noqa: F401
                           INDEX_ROOTS, ScanConfig, contract_terms, deliverable_ok, fetch_chain, one_series_per_expiry,  # noqa: F401
@@ -81,14 +82,20 @@ def trade_end(ticker: str, expiry: str, symbol=None) -> dict:
     decision (holders may instruct otherwise until their broker's deadline); for PM index series it
     fixes the cash settlement. None for AM series (settled on the next morning's opening print).
     """
+    am = ticker.lstrip("^").upper() in INDEX_ROOTS and contract_terms(ticker, symbol)["settlement"] != "PM"
+    end, known, earliest, ref = _schedule(str(expiry), am)
+    return {"trade_end": end, "trade_end_known": known, "trade_end_earliest": earliest, "exercise_ref": ref}
+
+
+@lru_cache(maxsize=4096)
+def _schedule(expiry: str, am_settled: bool) -> tuple:
+    """(trade_end, known, earliest, exercise_ref) for one expiry and settlement kind, computed once:
+    a broad scan has thousands of rows but only a few expiries. The latest cutoff is derived from
+    the close already computed."""
+    if am_settled:
+        return None, False, _ms(session_close(previous_session(last_trading_day(expiry)))), None
     close = equity_option_cutoff(expiry)
-    if ticker.lstrip("^").upper() in INDEX_ROOTS:
-        terms = contract_terms(ticker, symbol)
-        if terms["settlement"] != "PM":
-            earliest = session_close(previous_session(last_trading_day(expiry)))
-            return {"trade_end": None, "trade_end_known": False, "trade_end_earliest": _ms(earliest), "exercise_ref": None}
-    return {"trade_end": _ms(option_close_latest(expiry)), "trade_end_known": True,
-            "trade_end_earliest": _ms(close), "exercise_ref": _ms(close)}
+    return _ms(close + LATE_CLOSE), True, _ms(close), _ms(close)
 
 
 def _chart_chain(chain) -> tuple[list, list]:
@@ -131,6 +138,9 @@ def _summary_window(ticker: str, summary: dict, fetched_at: float) -> dict:
         if cut:
             until = min(until, cut)
     s["valid_until"] = until
+    # Was the session open when the summary's quotes were retrieved? A closed-session snapshot
+    # (evening, weekend, holiday) is the last session's market, not today's.
+    s["market_open"] = market_open_at(pd.Timestamp(got, unit="s", tz="UTC"))
     return s
 
 
