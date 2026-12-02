@@ -541,6 +541,29 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
         "script links carry a version tag, so a new page never runs cached older scripts");
 }
 
+// 37. REVIEW 14: contract identity, delayed opening, VIX forward
+{
+  const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
+  check(/const COLS = \[\s*\["contract_label", "Contract"/.test(html), "results table shows the contract first");
+  check(/function contractLabel\(r\)/.test(html) && /AM-settled/.test(html) && /PM-settled/.test(html), "contract label carries the settlement");
+  const sw = (html.match(/function showWorking\(r\) \{[\s\S]*?\n\}/) || [""])[0];
+  check(/workTitle"\)\.textContent = `How the numbers were worked out[\s\S]{0,200}contractLabel\(r\)/.test(sw), "worked-example title names the contract");
+  // delayed opening: a 9:31 a.m. snapshot (market_open false from the server) gives no verdict, and the reason says why
+  const early = T.weather({ atm_iv: 0.2, rv20: 0.3, iv_rv: 0.67, atm_iv_verified: true, asof: NOW, valid_until: NOW + 15 * 60000, market_open: false }, true, data);
+  check(/within 15 minutes of the open/.test(early.text) && !/cheap/.test(early.text), `delayed opening: ${early.text}`);
+  const ok = T.weather({ atm_iv: 0.2, rv20: 0.3, iv_rv: 0.67, atm_iv_verified: true, asof: NOW, valid_until: NOW + 15 * 60000, market_open: true }, true, data);
+  check(/umbrellas look cheap/.test(ok.text) && /delayed quotes, retrieved/.test(ok.text), "a current verdict is labelled as a delayed snapshot");
+  // VIX with an unverified forward: no odds, no model decay, no spot-relative move
+  const vix = row({ strike: 20, mid: 1.5, bid: 1.45, ask: 1.55, spot_used: 17, spot_source: "quote", forward_priced: true, exercise_style: "european", iv: 0.9, dte: 30 });
+  const dv = { ...data, summary: { spot: 17 } };
+  const tv = T.ticket(vix, dv);
+  check(tv && tv.pProfit === null && tv.theta === null && tv.move === null && /VIX future/.test(tv.oddsWhy) && /VIX future/.test(tv.meltWhy),
+        `VIX without a confirmed forward: ${JSON.stringify(tv && { p: tv.pProfit, th: tv.theta, mv: tv.move })}`);
+  const tp = T.ticket({ ...vix, spot_source: "parity" }, dv);
+  check(tp && tp.pProfit != null && tp.move != null, "VIX with a parity-confirmed level: figures shown");
+  check(!/NaN|null|undefined/.test(T.analogies({ ...vix, bucket: "Sensible" }, tv, dv).join(" ")), "no broken text in VIX analogies");
+}
+
 if (fails.length) {
   console.log(`${fails.length} FAILED`);
   fails.forEach(f => console.log(" -", f));

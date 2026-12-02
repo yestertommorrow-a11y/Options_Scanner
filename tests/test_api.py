@@ -72,7 +72,7 @@ def fixture(ticker, min_dte, max_dte):
         rows = [fair_row(k, kind) for k in range(94, 108, 2) for kind in ("call", "put")]
     elif ticker == "BELL":  # REVIEW 10: a scan that crosses the opening bell (expiries fetched one by one)
         rows = [dict(raw_row(dte=7), fetched_at=pd.Timestamp("2026-12-02 09:29:50", tz="America/New_York").timestamp()),
-                dict(raw_row(k=104, dte=30), fetched_at=pd.Timestamp("2026-12-02 09:30:20", tz="America/New_York").timestamp())]
+                dict(raw_row(k=104, dte=30), fetched_at=pd.Timestamp("2026-12-02 09:45:20", tz="America/New_York").timestamp())]
     else:
         raise ValueError(f"No price data found for '{ticker}'.")
     rows = [r for r in rows if min_dte <= (pd.Timestamp(r["expiry"]) - TODAY).days <= max_dte]
@@ -120,7 +120,7 @@ def run():
         check(main.trade_end("^SPX", "2026-12-07", "SPX261207C05000000")["trade_end_earliest"] == ny("2026-12-04 16:00"), "Monday expiry: earliest is Friday")
         check(main.trade_end("^SPX", "2026-11-30")["trade_end_earliest"] == ny("2026-11-27 13:00"), "earliest after an early close")
         # contract terms on every row
-        check(main.contract_terms("^SPX", "SPX261218C05000000") == {"series": "SPX", "settlement": "AM", "exercise_style": "european"}
+        check(main.contract_terms("^SPX", "SPX261218C05000000") == {"series": "SPX", "settlement": "AM", "exercise_style": "european", "forward_priced": False}
               and main.contract_terms("^SPX", "SPXW261218C05000000")["settlement"] == "PM"
               and main.contract_terms("AAPL", "AAPL261218C00200000")["exercise_style"] == "american"
               and main.contract_terms("^SPX", None)["exercise_style"] is None, "series, settlement and exercise style")
@@ -172,7 +172,7 @@ def run():
         by = {r["dte"]: r for r in b.get("rows", [])}
         pre, post = by.get(7), by.get(30)
         check(st == 200 and pre and post and pre["market_open"] is False and post["market_open"] is True
-              and post["asof"] - pre["asof"] == 30000 and b["asof"] == pre["asof"],
+              and post["asof"] - pre["asof"] == 930000 and b["asof"] == pre["asof"],
               f"per-expiry retrieval time and session label: {[(r['dte'], r.get('asof'), r.get('market_open')) for r in b.get('rows', [])]}")
         # REVIEW 10, FINDING 1: chart rows come from one settlement series per expiry
         idx = sc.prepare_by_series(pd.DataFrame(
@@ -198,6 +198,21 @@ def run():
         check(w["asof"] == int(t0 * 1000) and w["valid_until"] == ny("2026-12-04 16:00"), f"summary window ends at the cutoff: {w}")
         w2 = main._summary_window("AAPL", {"expiry": "2026-12-11", "fetched_at": t0}, t0 + 60)
         check(w2["valid_until"] == int(t0 * 1000) + 15 * 60000, "otherwise 15 minutes after retrieval")
+        # REVIEW 14: delayed quotes are the current session's only from open + 15 min to close + 15 min
+        import market_calendar as mc2
+        at = lambda t: mc2.session_quotes_at(pd.Timestamp(t, tz="America/New_York"))
+        check(not at("2026-12-02 09:31") and at("2026-12-02 09:46") and at("2026-12-02 16:10") and not at("2026-12-02 16:20")
+              and not at("2026-12-05 11:00"), "delayed-session window")
+        # REVIEW 14: DJXW is a standard PM-settled Dow series; unknown roots are reported by name
+        check(main.deliverable_ok("^DJX", "DJXW261218C00450000") and main.contract_terms("^DJX", "DJXW261218C00450000")["settlement"] == "PM",
+              "DJXW accepted as PM-settled")
+        djxw = pd.DataFrame([dict(fair_row(k, kind, dte=7), contractSymbol=f"DJXW{(TODAY + pd.Timedelta(days=7)).strftime('%y%m%d')}{kind[0].upper()}{k * 1000:08d}")
+                             for k in range(96, 105) for kind in ("call", "put")])
+        check(sc.standard_only(djxw, "^DJX")[1] == 0, "a DJXW-only chain keeps every row")
+        rep = sc.drop_report(pd.DataFrame({"contractSymbol": ["AAPL1261218C00200000", "AAPLZ261218C00200000", "AAPL261218C00200000", "junk"]}), "AAPL")
+        check(rep == {"adjusted": 1, "unrecognized": {"AAPLZ": 1, "unparsed": 1}}, f"drop report {rep}")
+        check(main.contract_terms("^VIX", "VIX261216C00020000")["forward_priced"] is True
+              and main.contract_terms("SPY", "SPY261218C00600000")["forward_priced"] is False, "VIX flagged as forward-priced")
         # REVIEW 13: the summary's own session state; a Saturday retrieval is a closed session
         sat = pd.Timestamp("2026-12-05 11:00", tz="America/New_York").timestamp()
         check(w["market_open"] is True and main._summary_window("AAPL", {"expiry": "2026-12-11", "fetched_at": sat}, sat)["market_open"] is False,

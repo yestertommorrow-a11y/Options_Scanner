@@ -20,7 +20,7 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
 
-from market_calendar import (LATE_CLOSE, equity_option_cutoff, last_trading_day, market_open_at,
+from market_calendar import (LATE_CLOSE, equity_option_cutoff, last_trading_day, market_open_at, session_quotes_at,
                              previous_session, session_close)
 from scanner_core import (BUCKETS, DIVIDEND_YIELD, MAX_DTE, MODES, RISK_FREE_RATE, TICKER_RE,  # noqa: F401
                           INDEX_ROOTS, ScanConfig, contract_terms, deliverable_ok, fetch_chain, one_series_per_expiry,  # noqa: F401
@@ -140,7 +140,8 @@ def _summary_window(ticker: str, summary: dict, fetched_at: float) -> dict:
     s["valid_until"] = until
     # Was the session open when the summary's quotes were retrieved? A closed-session snapshot
     # (evening, weekend, holiday) is the last session's market, not today's.
-    s["market_open"] = market_open_at(pd.Timestamp(got, unit="s", tz="UTC"))
+    # False until 15 minutes after the open: Yahoo's delayed quotes may still be the prior session's.
+    s["market_open"] = session_quotes_at(pd.Timestamp(got, unit="s", tz="UTC"))
     return s
 
 
@@ -197,7 +198,7 @@ def scan(
         got = got if isinstance(got, (int, float)) and math.isfinite(got) else fetched_at
         rec["asof"] = int(got * 1000)
         if got not in open_at:
-            open_at[got] = market_open_at(pd.Timestamp(got, unit="s", tz="UTC"))
+            open_at[got] = session_quotes_at(pd.Timestamp(got, unit="s", tz="UTC"))
         rec["market_open"] = open_at[got]
         rows.append({k: _clean(v) for k, v in rec.items()})
 
@@ -214,7 +215,7 @@ def scan(
         "served_at": int(time.time() * 1000),  # when this response was built: eligibility is judged from here on
         # Yahoo gives no quote timestamp: these are delayed snapshots, shown as indicative and
         # withdrawn after QUOTE_MAX_AGE_MS. market_open says whether the session was open at the fetch.
-        "market_open": market_open_at(pd.Timestamp(fetched_at, unit="s", tz="UTC")),
+        "market_open": session_quotes_at(pd.Timestamp(fetched_at, unit="s", tz="UTC")),
         "quote_max_age_ms": QUOTE_MAX_AGE_MS,
         "r": RISK_FREE_RATE,
         "q": DIVIDEND_YIELD,

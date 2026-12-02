@@ -299,8 +299,8 @@
     that strike: it means "rich or cheap versus the options around it", not risk-free profit.</p>
 </main>
 <!-- Version tags: a new page must never run with cached older scripts (their safety gates differ). -->
-<script src="charts.js?v=13"></script>
-<script src="tickets.js?v=13"></script>
+<script src="charts.js?v=14"></script>
+<script src="tickets.js?v=14"></script>
 <script>
 // ---------- static text ----------
 const MODES = [
@@ -332,6 +332,7 @@ const num = (d, sign) => v => v == null ? "" :
   (sign && v > 0 ? "+" : "") + Number(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
 // [key, heading, formatter, left-aligned, hover explanation]
 const COLS = [
+  ["contract_label", "Contract", v => v ?? "", true, "The exchange's contract symbol and, for index options, when it settles: AM = the next morning's opening print, PM = the expiry-day close. Two rows with the same strike and expiry can be different contracts."],
   ["type", "Type", v => v, true, "Call = right to buy at the strike (profits if price rises). Put = right to sell at the strike (profits if price falls)."],
   ["expiry", "Expiry", v => v, true, "Date the option stops existing."],
   ["dte", "DTE", num(0), false, "Days to expiry. Fewer days = faster time decay."],
@@ -525,6 +526,13 @@ function refreshTimed() {
   renderTickets();
   renderSummary(data.ticker, data.summary);  // market weather and the IV ÷ RV verdict expire too
   if (selected && !$("workBox").hidden) showWorking(selected);
+}
+// "SPXW261218P06000000 · PM-settled": which contract this row is, so SPX and SPXW at the same strike
+// and expiry stay distinguishable in the table and the worked example.
+function contractLabel(r) {
+  if (!r.contractSymbol) return "";
+  const st = { AM: "AM-settled", PM: "PM-settled" }[r.settlement];
+  return st ? `${r.contractSymbol} · ${st}` : r.contractSymbol;
 }
 $("moreTickets").addEventListener("click", () => { ticketLimit += 6; renderTickets(); });
 
@@ -827,7 +835,8 @@ function showWorking(r) {
   add(`${steps.length + 1}. Why it was listed`, lines.join("\n") + `\nSignal: ${r.signal}`,
     m === "UOA + Mispricing" ? "In the combined scan a contract needs to pass only one of the two tests (✓ on every item of that line)." : "Each listed contract passes every check on its scan's line.");
 
-  $("workTitle").textContent = `How the numbers were worked out: ${data.ticker} ${r.expiry} $${f(K)} ${r.type}`;
+  $("workTitle").textContent = `How the numbers were worked out: ${data.ticker} ${r.expiry} $${f(K)} ${r.type}` +
+    (r.contractSymbol ? ` (${contractLabel(r)})` : "");
   const spotWhy = r.spot_source === "quote"
     ? "Yahoo's stock quote: this expiry's call and put quotes were too wide, too few or did not agree on a price, so no Rich/Cheap verdict is given here"
     : "the price this expiry's option quotes imply, via put-call parity";
@@ -890,6 +899,7 @@ form.addEventListener("submit", async e => {
     d.recv_perf = performance.now();  // anchors the server time for cutoff and freshness checks
     data = d; rows = d.rows; sortKey = null; selected = null; ticketLimit = 6;
     showPreset();  // compare the form with the settings this response was scanned with
+    for (const r of rows) r.contract_label = contractLabel(r);
     renderSummary(d.ticker, d.summary);
     const stale = d.contracts && d.two_sided / d.contracts < 0.5;
     const sq = d.summary.spot_quoted, si = d.summary.spot;

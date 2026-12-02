@@ -115,6 +115,21 @@ def option_close_latest(expiry) -> pd.Timestamp:
     return equity_option_cutoff(expiry) + LATE_CLOSE
 
 
+QUOTE_DELAY = pd.Timedelta(minutes=15)  # Yahoo's advertised options-data delay
+
+
+def session_quotes_at(ts, delay=QUOTE_DELAY) -> bool:
+    """Do 15-minute-delayed quotes retrieved at ts come from the CURRENT session? Only from the
+    open + delay until the close + delay: a 9:31 a.m. fetch can still carry the prior session's
+    quotes, and Yahoo sends no quote timestamp to tell them apart."""
+    t = pd.Timestamp(ts)
+    t = t.tz_localize(NY) if t.tzinfo is None else t.tz_convert(NY)
+    day = t.tz_localize(None).normalize()
+    if not is_trading_day(day):
+        return False
+    return day.tz_localize(NY) + OPEN + delay <= t < session_close(day) + delay
+
+
 def market_open_at(ts) -> bool:
     """Is the regular session open at this moment?"""
     t = pd.Timestamp(ts)

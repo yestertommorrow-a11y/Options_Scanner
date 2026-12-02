@@ -206,13 +206,14 @@ INDEX_SERIES = {
     "RUT": {"RUT": "AM", "RUTW": "PM"},
     "VIX": {"VIX": "AM", "VIXW": "AM"},
     "XSP": {"XSP": "PM"},
-    "DJX": {"DJX": "AM"},
+    "DJX": {"DJX": "AM", "DJXW": "PM"},
     "OEX": {"OEX": "PM"},
     "XEO": {"XEO": "PM"},
     "XND": {"XND": "PM"},
     "MRUT": {"MRUT": "PM"},
 }
 INDEX_ROOTS = set(INDEX_SERIES)
+FORWARD_PRICED = {"VIX"}  # underlyings whose options price off a futures level, not spot
 ROOT_SETTLEMENT = {root: s for roots in INDEX_SERIES.values() for root, s in roots.items()}
 OCC_RE = re.compile(r"^([A-Z]+\d?)(\d{6})[CP]\d{8}$")  # root (adjusted series end in a digit), YYMMDD, C/P, strike
 
@@ -252,11 +253,14 @@ def contract_terms(ticker: str, symbol) -> dict:
     """Series root, settlement and exercise style of one contract (None when unknown)."""
     root = series_root(symbol)
     if ticker.lstrip("^").upper() not in INDEX_ROOTS:
-        return {"series": root, "settlement": "physical", "exercise_style": "american"}
+        return {"series": root, "settlement": "physical", "exercise_style": "american", "forward_priced": False}
     if root is None:
-        return {"series": None, "settlement": None, "exercise_style": None}
+        return {"series": None, "settlement": None, "exercise_style": None,
+                "forward_priced": ticker.lstrip("^").upper() in FORWARD_PRICED}
     return {"series": root, "settlement": ROOT_SETTLEMENT.get(root),
-            "exercise_style": "american" if root in AMERICAN_INDEX else "european"}
+            "exercise_style": "american" if root in AMERICAN_INDEX else "european",
+            # VIX options are priced off the expiry's VIX FUTURE, which can sit far from spot VIX
+            "forward_priced": ticker.lstrip("^").upper() in FORWARD_PRICED}
 
 
 def prepare_by_series(raw: pd.DataFrame, spot: float, today=None) -> pd.DataFrame:
@@ -296,6 +300,25 @@ def primary_series(chain: pd.DataFrame, ticker: str):
     pm = [s for s in counts.index if ROOT_SETTLEMENT.get(s) == "PM" and s != base] or \
          [s for s in counts.index if ROOT_SETTLEMENT.get(s) == "PM"]
     return pm[0] if pm else counts.index[0]
+
+
+def drop_report(raw: pd.DataFrame, ticker: str) -> dict:
+    """Why rows were rejected: adjusted series (the root plus a digit, e.g. AAPL1) versus roots
+    this app doesn't recognise for the ticker (reported by name, so a missing series can be added)."""
+    out = {"adjusted": 0, "unrecognized": {}}
+    if "contractSymbol" not in raw:
+        return out
+    base = re.sub(r"[^A-Z0-9]", "", ticker.lstrip("^").upper())
+    for sym in raw["contractSymbol"]:
+        if deliverable_ok(ticker, sym):
+            continue
+        root = series_root(sym)
+        if root is not None and re.fullmatch(re.escape(base) + r"[A-Z]?\d", root):
+            out["adjusted"] += 1
+        else:
+            key = root or "unparsed"
+            out["unrecognized"][key] = out["unrecognized"].get(key, 0) + 1
+    return out
 
 
 def fetch_chain(ticker: str, min_dte: int, max_dte: int, max_expiries: int = 12):
@@ -350,9 +373,13 @@ def fetch_chain(ticker: str, min_dte: int, max_dte: int, max_expiries: int = 12)
     if not frames:
         raise ValueError(f"Yahoo returned no option data for '{ticker}' between {min_dte} and {max_dte} DTE.")
     raw = pd.concat(frames, ignore_index=True)
+    report = drop_report(raw, ticker)
     raw, dropped = standard_only(raw, ticker)
     if raw.empty:
-        raise ValueError(f"Yahoo returned only adjusted or non-standard contracts for '{ticker}'.")
+        unk = ", ".join(sorted(report["unrecognized"]))
+        raise ValueError(f"Yahoo returned no standard contracts for '{ticker}': "
+                         + (f"{report['adjusted']} adjusted; " if report["adjusted"] else "")
+                         + (f"unrecognized series {unk}." if unk else "none usable."))
 
     chain = prepare_by_series(raw, spot, today)
     main_series = primary_series(chain, ticker)
@@ -360,6 +387,8 @@ def fetch_chain(ticker: str, min_dte: int, max_dte: int, max_expiries: int = 12)
     summary = summarize(base, spot, hist["Close"])
     summary.update(coverage(chain, returned, len(in_window)))
     summary["nonstandard_dropped"] = dropped
+    summary["adjusted_dropped"] = report["adjusted"]
+    summary["unrecognized_series"] = report["unrecognized"]
     summary["series"] = main_series
     summary["series_list"] = sorted(chain["series"].dropna().unique().tolist()) if "series" in chain else []
     return spot, chain, summary

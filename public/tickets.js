@@ -208,7 +208,10 @@
     // With a day or less left and no known settlement time (index series: some settle at the next
     // morning's open), the last-day decay can't be placed in time, so it is withheld.
     const horizonUnknown = !atExpiry && hl == null && row.trade_end_known === false && row.dte <= 1;
-    const meltShare = pastRef ? (tv > 0.005 ? null : 0)
+    // VIX options price off the expiry's VIX future. Unless parity confirmed that level for this
+    // expiry, the spot used here can be far from it: no odds, model decay or spot-relative move.
+    const fwdUnverified = row.forward_priced === true && row.spot_source !== "parity";
+    const meltShareRaw = pastRef ? (tv > 0.005 ? null : 0)
       : atExpiry ? 1
       : horizonUnknown ? (tv > 0.005 ? null : 0)
       : tvNow > 1e-9 ? Math.max(0, Math.min(1, (vNow - vTomorrow) / tvNow))
@@ -217,23 +220,26 @@
     // For American options that is minus the time value; a European (cash-settled) option can be
     // priced BELOW its payoff (its floor is discounted), so the change can be a gain.
     const payoff = Math.max(isCall ? S - K : K - S, 0);
+    const meltShare = fwdUnverified && tv > 0.005 ? null : meltShareRaw;
     const dayChange = meltShare == null ? null
       : atExpiry && !pastRef ? (payoff - mid) * 100
       : -meltShare * tv * 100;
     // Odds need the price-movement horizon to expiry. After the closing exercise reference the price
     // that decides the payoff is (by default) already in, and an index series with a day or less and
     // no known settlement time has no reliable horizon: the model odds are withheld in both cases.
-    const oddsWhy = pastRef ? "the expiry-day closing price that decides the payoff is already in"
+    const oddsWhy = fwdUnverified ? "VIX options price off the expiry's VIX future, and these quotes didn't confirm that level"
+      : pastRef ? "the expiry-day closing price that decides the payoff is already in"
       : horizonUnknown || (row.trade_end_known === false && row.dte <= 1)
       ? "its settlement time isn't known (some index series settle at the next morning's open)" : "";
-    const meltWhy = meltShare != null ? "" : pastRef
+    const meltWhy = fwdUnverified && meltShareRaw != null ? "VIX options price off the expiry's VIX future, which these quotes didn't confirm"
+      : meltShare != null ? "" : pastRef
       ? "the closing price that sets the default exercise decision is already in; what's left depends on after-hours moves and exercise instructions"
       : horizonUnknown
       ? "its settlement time isn't known (some index series settle at the next morning's open)"
       : "the model values it at or below exercise value";
     return {
       S, K, isCall, mid, T, days: Math.max(row.dte, 0), hoursLeft: hl, byExpiry: atExpiry, meltWhy,
-      cost: mid * 100, maxLoss: mid * 100, be, move: be / S - 1,
+      cost: mid * 100, maxLoss: mid * 100, be, move: fwdUnverified ? null : be / S - 1,
       pProfit: oddsWhy ? null : isCall ? pUp : (be > 0 ? 1 - pUp : 0), oddsWhy,
       theta: dayChange,                     // $ per contract over the next day, <= 0, |.| <= time value; null = unknown
       thetaPct: dayChange == null ? null : dayChange / (mid * 100),    // share of the quoted premium
@@ -304,7 +310,7 @@
     else if (row.bucket === "Deep ITM")
       lines.push(`Like owning the stock on a deposit: it moves almost dollar for dollar with ${und}, and most of the price is real value rather than melting time value.`);
     else if (row.bucket === "Sensible")
-      lines.push(`Like a bet that only pays if ${und} moves ${sgnPc(t.move)} by expiry` +
+      lines.push(`Like a bet that only pays if ${und} moves ${t.move == null ? "past break-even" : sgnPc(t.move)} by expiry` +
         (t.pProfit == null ? ", and the clock is against it." : `: the model gives that about ${pc(t.pProfit)}, and the clock is against it.`));
     if (t.tollPct != null && t.tollPct > 0.05)
       lines.push(`Toll booth: buying at the ask and selling at the bid costs about ${usd(t.toll)} (${pc(t.tollPct, 1)}) before you've made a cent, like a currency exchange's buy/sell gap.`);
@@ -351,7 +357,7 @@
       const metric = (k, v, tone) => { const m = el("div", "t-m", grid); el("div", "t-k", m, k); el("div", "t-v" + (tone ? " " + tone : ""), m, v); };
       metric(openAt(row, d) === false ? "Cost at last session's quote" : "Cost to enter (indicative)", usd(t.cost));
       metric("Most you can lose", usd(t.maxLoss), "neg");
-      metric("Move to break even", sgnPc(t.move));
+      metric("Move to break even", t.move == null ? "n/a" : sgnPc(t.move));
       metric("Model chance of profit", t.pProfit == null ? "n/a" : pc(t.pProfit));
       if (t.pProfit == null) el("p", "t-snap", card, `No model odds: ${t.oddsWhy}.`);
 
@@ -386,7 +392,7 @@
     if (nowMs(d) >= s.valid_until)
       return { ok: false, why: `the quotes behind it were retrieved ${fin(s.asof) ? etTime(s.asof) : "earlier"} and are no longer current` };
     if (s.market_open === false)
-      return { ok: false, why: `the quotes were retrieved ${fin(s.asof) ? etTime(s.asof) : ""} while the market was closed, so they are the last session's prices, not today's market` };
+      return { ok: false, why: `the quotes were retrieved ${fin(s.asof) ? etTime(s.asof) : ""} while the market was closed or within 15 minutes of the open (Yahoo's quotes are delayed), so they may be the last session's prices, not today's market` };
     if (s.market_open !== true) return { ok: false, why: "the server didn't say whether the market was open when these quotes were retrieved" };
     return { ok: true, why: "" };
   }
@@ -403,6 +409,11 @@
   }
 
   function weather(s, analogyOn, d) {
+    const w = weatherRead(s, analogyOn, d);
+    if (w && marketRead(s, d).ok && fin(s.asof)) w.text += ` (From Yahoo's delayed quotes, retrieved ${etTime(s.asof)}.)`;
+    return w;
+  }
+  function weatherRead(s, analogyOn, d) {
     if (s.atm_iv == null) return null;
     const iv = s.atm_iv, rv = s.rv20, ratio = s.iv_rv;
     const cur = summaryCurrent(s, d);
