@@ -36,8 +36,14 @@
   const usd = (v, d = 0) => (v < 0 ? "−$" : "$") + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
   const pc = (v, d = 0) => (v * 100).toFixed(d) + "%";
   const sgnPc = (v, d = 1) => (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v * 100).toFixed(d) + "%";
-  // "$37 a day", or "$341 by tomorrow" when about a day is left (it can't melt for longer).
-  const meltWords = t => `${usd(Math.abs(t.theta))} ${t.days <= 1 ? "by tomorrow" : "a day"}`;
+  // "$37 a day", or "$341 by expiry" when trading ends within a day (it can't melt for longer).
+  const meltWords = t => `${usd(Math.abs(t.theta))} ${t.byExpiry ? "by expiry" : "a day"}`;
+  // Hours from when the quotes were fetched (d.asof) to the contract's last trading moment
+  // (row.trade_end, from the API). null when either is missing: no precise timing is claimed then.
+  function hoursLeft(row, d) {
+    return fin(row.trade_end) && d && fin(d.asof) ? (row.trade_end - d.asof) / 3.6e6 : null;
+  }
+  const etTime = ms => new Date(ms).toLocaleString("en-US", { timeZone: "America/New_York", weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) + " ET";
   function el(tag, cls, parent, text) {
     const e = document.createElement(tag);
     if (cls) e.className = cls;
@@ -70,6 +76,9 @@
 
   function ticketStatus(row, d) {
     const live = row.quote ? row.quote === "live" : (row.bid > 0 && row.ask > 0 && row.ask >= row.bid);
+    const hl = hoursLeft(row, d);
+    if (hl != null && hl <= 0)
+      return { ok: false, reason: `Trading had ended when these quotes were fetched (last trading ${row.trade_end_known === false ? "may have been" : "was"} ${etTime(row.trade_end)}), so the quote can't be dealt.` };
     if (row.quote === "crossed" || row.iv_source === "crossed")
       return { ok: false, reason: "Crossed quote (bid above ask), so there is no tradable price." };
     if (row.iv_source === "rejected")
@@ -95,25 +104,30 @@
     const intr = Math.max(isCall ? S - K : K - S, 0);
     const tv = Math.max(mid - intr, 0);
     const live = row.quote ? row.quote === "live" : (row.bid > 0 && row.ask >= row.bid);
-    // share of time value gone after half the remaining days, price and IV unchanged
-    const vNow = bs(S, K, T, r, q, iv, isCall);
-    const tvNow = vNow - intr, tvHalf = bs(S, K, T / 2, r, q, iv, isCall) - intr;
+    // Melt runs on the time left until trading ends when the API supplies it (a 9:30 a.m. scan of a
+    // contract expiring tomorrow has 30.5 hours, not 24); otherwise on the scanner's day count.
+    const hl = hoursLeft(row, d);
+    const Tm = hl != null ? Math.max(hl, 0) / 8760 : T;
+    // share of time value gone after half the remaining time, price and IV unchanged
+    const vNow = bs(S, K, Tm, r, q, iv, isCall);
+    const tvNow = vNow - intr, tvHalf = bs(S, K, Tm / 2, r, q, iv, isCall) - intr;
     // Melt is measured on the QUOTED premium: the model says what share of its own time value goes
     // over the next calendar day (price and IV unchanged); that share is applied to the time value
     // in the quoted mid. Using the model's dollars directly broke when the model mark differs from
     // the quote (e.g. paired IV), and theta overstates the loss with about a day left. The result
     // can never exceed the time value you actually pay for.
-    const tvTomorrow = bs(S, K, Math.max(T - 1 / 365, 0), r, q, iv, isCall) - intr;
-    // If the one-day horizon reaches expiry, all quoted time value is gone by then, whatever the
-    // model says. Before that, a model mark at or below intrinsic (European value of an American
-    // option, or a paired IV that doesn't fit this quote) gives no usable share: melt is unknown.
-    const atExpiry = row.dte <= 1;
+    const tvTomorrow = bs(S, K, Math.max(Tm - 1 / 365, 0), r, q, iv, isCall) - intr;
+    // If trading ends within the next 24 hours, all quoted time value is gone by then, whatever the
+    // model says (only claimed when the cutoff is known). Otherwise a model mark at or below
+    // intrinsic (European value of an American option, or a paired IV that doesn't fit this quote)
+    // gives no usable share: melt is unknown.
+    const atExpiry = hl != null && hl <= 24;
     const meltShare = atExpiry ? 1
       : tvNow > 1e-9 ? Math.max(0, Math.min(1, (tvNow - Math.max(tvTomorrow, 0)) / tvNow))
       : tv > 0.005 ? null : 0;
     const dayChange = meltShare == null ? null : -meltShare * tv * 100;
     return {
-      S, K, isCall, mid, T, days: Math.max(row.dte, 0),
+      S, K, isCall, mid, T, days: Math.max(row.dte, 0), hoursLeft: hl, byExpiry: atExpiry,
       cost: mid * 100, maxLoss: mid * 100, be, move: be / S - 1,
       pProfit: isCall ? pUp : (be > 0 ? 1 - pUp : 0),
       theta: dayChange,                     // $ per contract over the next day, <= 0, |.| <= time value; null = unknown
@@ -230,7 +244,7 @@
 
       const melt = el("div", "t-melt", card);
       const top = el("div", "t-row", melt);
-      el("span", "", top, t.days <= 1 ? "Melt by tomorrow (time decay)" : "Daily melt (time decay)");
+      el("span", "", top, t.byExpiry ? "Melt by expiry (time decay)" : "Daily melt (time decay)");
       el("span", "", top, t.tv < 0.5 ? "no time value left to melt"
         : t.theta == null ? "can't be estimated: the model values it at or below exercise value"
         : t.theta < -0.5 ? `${meltWords(t)} · ${pc(-t.thetaPct, 0)} of price` : "under $1 a day");
@@ -313,6 +327,17 @@
     return (analogyOn ? ana[name] + " " : "") + plain;
   }
 
+  // Settings a response was scanned with (its config) vs. the form: mode and the six limits.
+  function sameSettings(a, b) {
+    return a.mode === b.mode && Object.keys(LIMIT_TEXT).every(k => +a[k] === +b[k]);
+  }
+  // "Unusual Activity: volume ≥ 10, open interest ≥ 0, Vol/OI ≥ 0.5." for the applied-settings line.
+  function appliedText(cfg) {
+    const rule = APPLIES[cfg.mode] || APPLIES["UOA + Mispricing"];
+    const keys = cfg.mode === "UOA + Mispricing" ? Object.keys(LIMIT_TEXT) : rule.all;
+    return `${cfg.mode || "UOA + Mispricing"}: ${keys.map(k => LIMIT_TEXT[k](cfg[k])).join(", ")}.`;
+  }
+
   // ---------- analogy lines for the worked example ----------
   function stepAnalogy(stepNo, row, d) {
     const t = ticket(row, d);
@@ -324,7 +349,7 @@
       case 8: return t.tv < 0.5 ? "Analogy: there is almost no ice left to melt: the price is nearly all intrinsic value."
         : t.theta == null ? `Analogy: rent on a bet, but the meter can't be read here: the model values this option at or below its exercise value, so it can't say how fast the ${usd(t.tv)} of time value melts.`
         : `Analogy: rent on a bet. Holding it one more day costs about ${usd(-t.theta)} per contract of the ${usd(t.tv)} time value you paid, if nothing else changes` +
-          (t.days <= 1 ? " (it expires by then, so that's all of it)." : ".");
+          (t.byExpiry ? " (it stops trading within a day, so that's all of it)." : ".");
       case 12: {
         if (!(fin(row.edge_pct) && row.theo > 0)) return "";
         const cents = Math.round(row.mid / row.theo * 100);
@@ -338,5 +363,5 @@
     }
   }
 
-  window.ScanTickets = { render, weather, presetText, stepAnalogy, PRESETS, APPLIES, ticket, ticketStatus, chips, analogies };
+  window.ScanTickets = { render, weather, presetText, sameSettings, appliedText, stepAnalogy, PRESETS, APPLIES, ticket, ticketStatus, chips, analogies };
 })();

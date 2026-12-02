@@ -13,6 +13,8 @@ import math
 import time
 from pathlib import Path
 
+import pandas as pd
+
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
 
@@ -42,14 +44,35 @@ def _clean(v):
 
 
 def _get_chain(ticker: str, min_dte: int, max_dte: int):
+    """Returns (data, cached, fetched_at): fetched_at is when the quotes were fetched (epoch s)."""
     key = (ticker, min_dte, max_dte)
     hit = _cache.get(key)
     if hit and time.time() - hit[0] < CACHE_TTL:
-        return hit[1], True
+        return hit[1], True, hit[0]
     data = fetch_chain(ticker, min_dte, max_dte)
     _cache.clear()  # keep memory small: one chain per instance
-    _cache[key] = (time.time(), data)
-    return data, False
+    now = time.time()
+    _cache[key] = (now, data)
+    return data, False, now
+
+
+# Cash-settled index options: monthly (AM-settled) series stop trading the business day BEFORE the
+# listed expiry, and Yahoo doesn't say which series a contract belongs to.
+INDEX_ROOTS = {"SPX", "NDX", "RUT", "VIX", "XSP", "DJX", "OEX", "XND", "MRUT", "XEO"}
+
+
+def trade_end(ticker: str, expiry: str) -> tuple[int, bool]:
+    """Last moment the contract can trade (epoch ms) and whether that schedule is known.
+
+    Equity and ETF options trade until 4 p.m. New York time on the expiry date. For index options
+    the series schedule is unknown, so the conservative cutoff is 4 p.m. on the business day before.
+    """
+    day = pd.Timestamp(expiry)
+    known = ticker.lstrip("^") not in INDEX_ROOTS
+    if not known:
+        day = day - pd.offsets.BDay(1)
+    end = (day.normalize() + pd.Timedelta(hours=16)).tz_localize("America/New_York")
+    return int(end.timestamp() * 1000), known
 
 
 def _chart_chain(chain) -> tuple[list, list]:
@@ -107,7 +130,7 @@ def scan(
         raise HTTPException(400, str(exc))
 
     try:
-        (spot, chain, summary), cached = _get_chain(ticker, min_dte, max_dte)
+        (spot, chain, summary), cached, fetched_at = _get_chain(ticker, min_dte, max_dte)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     except Exception as exc:  # network / Yahoo errors
@@ -119,6 +142,8 @@ def scan(
     rows = []
     for rec in result.reindex(columns=COLUMNS).to_dict("records"):
         rec["expiry"] = rec["expiry"].strftime("%Y-%m-%d") if rec["expiry"] is not None else None
+        if rec["expiry"]:
+            rec["trade_end"], rec["trade_end_known"] = trade_end(ticker, rec["expiry"])
         rows.append({k: _clean(v) for k, v in rec.items()})
 
     return {
@@ -128,6 +153,7 @@ def scan(
         "contracts": len(chain),
         "two_sided": int((chain["quote"] == "live").sum()) if len(chain) else 0,  # same rule as pricing
         "cached": cached,
+        "asof": int(fetched_at * 1000),  # when these quotes were fetched (epoch ms)
         "r": RISK_FREE_RATE,
         "q": DIVIDEND_YIELD,
         "config": {**cfg.__dict__, "mode": mode},

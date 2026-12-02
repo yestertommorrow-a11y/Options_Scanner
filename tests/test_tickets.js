@@ -31,6 +31,10 @@ function bsRef(S, K, Ty, r, q, s, call) {
 const pAboveRef = (S, X, Ty, r, q, s) => NR((Math.log(S / X) + (r - q - s * s / 2) * Ty) / (s * Math.sqrt(Ty)));
 
 const data = { ticker: "TEST", r: 0.045, q: 0.0, summary: { spot: 100 } };
+const NOW = Date.UTC(2026, 11, 1, 15, 0);           // scan time: Tue 1 Dec 2026, 10:00 a.m. ET
+const H = 3.6e6;                                      // one hour in ms
+const timed = (hours, known = true) => ({ trade_end: NOW + hours * H, trade_end_known: known });
+const dataNow = { ...data, asof: NOW };
 const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, dte: 30, spot_used: 100, spot_source: "parity",
   bid: 1.95, ask: 2.05, last: 2, quote: "live", iv_source: "mid", spread_pct: 5, signal: "UOA 2.0x", bucket: "Sensible",
   delta: 0.3, edge_pct: null, theo: null }, o);
@@ -156,7 +160,7 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
 // 10. worked-example analogies
 {
   check(/about a dollar for a dollar/.test(T.stepAnalogy(12, row({ edge_pct: 1, theo: 2.02 }), data)), "small edge reads as fair");
-  check(/so that's all of it/.test(T.stepAnalogy(8, row({ dte: 1, strike: 101, mid: 1.2 }), data)), "1-day rent wording");
+  check(/so that's all of it/.test(T.stepAnalogy(8, row({ dte: 0, strike: 101, mid: 1.2, ...timed(6) }), dataNow)), "last-day rent wording");
   check(T.stepAnalogy(5, row({}), data) === "", "steps without an analogy return empty");
 }
 // 11. Balanced preset equals the page's default inputs (so the default view is "Balanced")
@@ -236,8 +240,8 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
 }
 // 18. REVIEW 3, FINDING 3: melt through expiry is the whole quoted time value; unknown when the model can't split it
 {
-  const d600 = { ...data, summary: { spot: 600 } };
-  const put1 = row({ type: "put", iv_source: "pair", spot_used: 600, strike: 610, mid: 10.15, bid: 10.05, ask: 10.25, iv: 0.149, dte: 1, delta: -0.9, bucket: "Deep ITM" });
+  const d600 = { ...data, asof: NOW, summary: { spot: 600 } };
+  const put1 = row({ type: "put", iv_source: "pair", spot_used: 600, strike: 610, mid: 10.15, bid: 10.05, ask: 10.25, iv: 0.149, dte: 0, delta: -0.9, bucket: "Deep ITM", ...timed(6) });
   const t1 = T.ticket(put1, d600);
   check(t1 && near(t1.tv, 15, 1e-6) && near(t1.theta, -15, 1e-6), `1-day put loses all $15 of time value, got ${t1 && t1.theta}`);
   check(/\$15 per contract of the \$15 time value/.test(T.stepAnalogy(8, put1, d600)), "step 8 states the full loss at expiry");
@@ -246,6 +250,43 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   check(t5 && t5.theta === null && t5.thetaPct === null, `model at/below intrinsic before expiry -> melt unknown, got ${t5 && t5.theta}`);
   check(/can't be read/.test(T.stepAnalogy(8, put5, d600)), "step 8 says melt is unknown");
   check(!T.analogies(put5, t5, d600).some(l => /NaN|null/.test(l)), "no NaN/null text when melt is unknown");
+}
+
+// 19. REVIEW 4, FINDING 1 (high): timing comes from the trading cutoff, not the calendar date
+{
+  const ended = row({ dte: 0, ...timed(-1) });
+  const st = T.ticketStatus(ended, dataNow);
+  check(!st.ok && /Trading had ended/.test(st.reason) && /was Tue, Dec 1/.test(st.reason) && T.ticket(ended, dataNow) === null,
+        `quotes after the cutoff: ${JSON.stringify(st)}`);
+  check(/may have been/.test(T.ticketStatus(row({ dte: 1, ...timed(-1, false) }), dataNow).reason), "index cutoff is stated as uncertain");
+  // 9:30 a.m. scan, expiry tomorrow at 4 p.m.: 30.5 hours left, so NOT all time value goes "by tomorrow"
+  const d930 = { ...data, asof: NOW - 0.5 * H };
+  const t30 = T.ticket(row({ dte: 1, ...timed(30) }), d930);
+  check(t30 && !t30.byExpiry && near(t30.hoursLeft, 30.5) && t30.theta > -t30.tv + 1e-9, `30.5h left: ${t30 && t30.theta} of ${t30 && t30.tv}`);
+  const t6 = T.ticket(row({ dte: 0, strike: 101, mid: 1.2, ...timed(6) }), dataNow);
+  check(t6.byExpiry && near(t6.theta, -t6.tv, 1e-9), "under 24h of trading: all quoted time value melts by expiry");
+  // no cutoff from the API: no expiry claim at all
+  const tn = T.ticket(row({ dte: 1 }), data);
+  check(tn && !tn.byExpiry && tn.hoursLeft === null, "no schedule -> no 'by expiry' claim");
+}
+// 20. REVIEW 4, FINDING 2: presets are next-scan settings; results name the settings they used
+{
+  const cfg = { mode: "UOA + Mispricing", min_volume: 10, min_oi: 0, uoa_ratio: 0.5, edge_pct: 3, max_spread_pct: 25, min_price: 0.05 };
+  check(T.sameSettings(cfg, { ...T.PRESETS.bold, mode: "UOA + Mispricing" }), "bold config matches the bold preset");
+  check(!T.sameSettings(cfg, { ...T.PRESETS.cautious, mode: "UOA + Mispricing" }), "cautious form differs from a bold scan");
+  check(!T.sameSettings(cfg, { ...T.PRESETS.bold, mode: "Mispricing" }), "mode change counts as different");
+  check(/^UOA \+ Mispricing: volume ≥ 10, open interest ≥ 0, Vol\/OI ≥ 0\.5, spread ≤ 25%, price ≥ \$0\.05, edge ≥ 3%\.$/.test(T.appliedText(cfg)), T.appliedText(cfg));
+  const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
+  const sp = (html.match(/function showPreset\(\) \{[\s\S]*?\n\}/) || [""])[0];
+  check(/Next scan/.test(sp) && /sameSettings\(data\.config/.test(sp) && /appliedText\(data\.config\)/.test(sp), "showPreset labels next-scan settings and shows applied ones");
+  check(/data = d; rows = d\.rows;[^\n]*\n\s*showPreset\(\);/.test(html), "showPreset re-runs when a response (possibly in flight during a preset change) arrives");
+  check(/id="applied"/.test(html), "applied-settings line exists");
+}
+// 21. REVIEW 4, FINDING 3: the IV ÷ RV card gives no verdict from unverified ATM IV
+{
+  const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
+  const card = (html.match(/cards\.push\(\["IV ÷ RV"[\s\S]*?\]\);/) || [""])[0];
+  check(/atm_iv_verified !== true/.test(card) && card.indexOf("Not compared") < card.indexOf("favours buyers"), "IV/RV verdict gated on atm_iv_verified");
 }
 
 if (fails.length) {

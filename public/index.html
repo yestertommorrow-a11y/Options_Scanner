@@ -220,6 +220,7 @@
       <button type="button" id="advBtn" aria-expanded="false" aria-controls="fs">⚙ Advanced settings</button>
     </div>
     <p class="note" id="presetHelp"></p>
+    <p class="note" id="applied" hidden></p>
     <fieldset id="fs" class="collapsed">
       <legend>Scan Settings</legend>
       <label><b>Ticker</b><input name="ticker" value="SPY" required maxlength="16" autocapitalize="characters">
@@ -526,7 +527,12 @@ function showPreset() {
   // Describe what the selected scan type actually enforces on every result (spread and price are
   // not checked for unusual-activity matches), using the values currently in the form.
   const vals = Object.fromEntries(PRESET_FIELDS.map(k => [k, +form[k].value]));
-  $("presetHelp").textContent = ScanTickets.presetText(presetName, analogyOn, form.mode.value, vals);
+  let help = "Next scan · " + ScanTickets.presetText(presetName, analogyOn, form.mode.value, vals);
+  if (data && data.config && !ScanTickets.sameSettings(data.config, { ...vals, mode: form.mode.value }))
+    help += " The results below still come from the last scan's settings: press Fetch & Scan to apply these.";
+  $("presetHelp").textContent = help;
+  $("applied").hidden = !(data && data.config);
+  if (data && data.config) $("applied").textContent = "Results below were scanned with " + ScanTickets.appliedText(data.config);
 }
 form.mode.addEventListener("change", () => showPreset());
 document.querySelectorAll("[data-preset]").forEach(b => b.addEventListener("click", () => {
@@ -632,7 +638,11 @@ function renderSummary(t, s) {
   }
   if (s.iv_rv != null) {
     cards.push(["IV ÷ RV", f(s.iv_rv),
-      s.iv_rv > 1 ? "Options are priced for more movement than has recently happened: option buyers pay up, and time decay tends to favour sellers."
+      s.atm_iv_verified !== true
+        ? (s.spot_source === "quote"
+            ? "Not compared: the ATM IV was solved against a stock price the option quotes didn't confirm, so this ratio may reflect a stale price rather than option prices."
+            : "Not compared: the ATM IV isn't backed by live two-sided quotes (part of it is Yahoo's estimate), so this ratio says nothing reliable about option prices.")
+      : s.iv_rv > 1 ? "Options are priced for more movement than has recently happened: option buyers pay up, and time decay tends to favour sellers."
                   : "Options are priced for less movement than has recently happened: options look cheap versus recent moves, which favours buyers if that movement continues.",
       `ATM IV ÷ RV = ${f(s.atm_iv, 4)} ÷ ${f(s.rv20, 4)} = ${f(s.iv_rv)}`]);
   }
@@ -796,6 +806,7 @@ function fieldError(e) {
 }
 function clearResults() {
   data = null; rows = []; sortKey = null; selected = null; marketDrawnFor = null; ticketLimit = 6;
+  $("applied").hidden = true;
   $("ticketBox").hidden = true;
   $("tickets").textContent = "";
   $("weather").hidden = true;
@@ -830,6 +841,7 @@ form.addEventListener("submit", async e => {
       throw new Error(typeof x === "string" ? x : Array.isArray(x) ? x.map(fieldError).join(" ") : `Request failed (${res.status}).`);
     }
     data = d; rows = d.rows; sortKey = null; selected = null; ticketLimit = 6;
+    showPreset();  // compare the form with the settings this response was scanned with
     renderSummary(d.ticker, d.summary);
     const stale = d.contracts && d.two_sided / d.contracts < 0.5;
     const sq = d.summary.spot_quoted, si = d.summary.spot;

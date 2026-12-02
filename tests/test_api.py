@@ -88,6 +88,12 @@ def run():
               f"Tight Spreads rows {[(r['strike'], r['dte']) for r in b.get('rows', [])]}")
         check(b["two_sided"] == 2 and b["contracts"] == 3, f"live quote count {b.get('two_sided')} of {b.get('contracts')}")
         crossed = next((r for r in b["chain"] if r[2] == 106), None)
+        check(isinstance(b.get("asof"), int) and all(isinstance(r.get("trade_end"), int) and r.get("trade_end_known") is True
+              for r in b["rows"]), "scan time and per-contract trading cutoff are sent")
+        ny = lambda t: int(pd.Timestamp(t, tz="America/New_York").timestamp() * 1000)
+        check(main.trade_end("SPY", "2026-12-04") == (ny("2026-12-04 16:00"), True), "equity cutoff is 4 p.m. ET on expiry")
+        check(main.trade_end("^SPX", "2026-12-07") == (ny("2026-12-04 16:00"), False),
+              "index cutoff is the business day before, flagged unknown")
         check(crossed is not None, "crossed contract still listed in chart data")
         st, b = get(ticker="  test ", mode="Delta Bucket", min_price=0)
         check(st == 200 and b["ticker"] == "TEST" and len(b["rows"]) == 3 and b["cached"], "normalised ticker hits the cache")
