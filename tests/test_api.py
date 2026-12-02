@@ -92,23 +92,34 @@ def run():
               for r in b["rows"]), "scan time and per-contract trading cutoff are sent")
         ny = lambda t: int(pd.Timestamp(t, tz="America/New_York").timestamp() * 1000)
         check(isinstance(b.get("served_at"), int) and b["served_at"] >= b["asof"], "response time sent, not before the snapshot")
-        te = lambda t, e, s=None: (main.trade_end(t, e, s)["trade_end"], main.trade_end(t, e, s)["trade_end_known"])
-        check(te("AAPL", "2026-12-04") == (ny("2026-12-04 16:00"), True), "equity option cutoff is 4 p.m. ET on expiry")
-        # product-specific option close: SPY/QQQ/IWM/DIA options trade until 4:15 (1:15 on early closes)
-        check(te("SPY", "2026-12-04") == (ny("2026-12-04 16:15"), True), "SPY options trade until 4:15 p.m.")
+        win = lambda t, e, s=None: (main.trade_end(t, e, s)["trade_end_earliest"], main.trade_end(t, e, s)["trade_end"],
+                                    main.trade_end(t, e, s)["trade_end_known"])
+        # REVIEW 9, FINDING 4: equity/ETF cutoff is a window, close .. close + 15 min (extended session
+        # membership isn't verified here), with the close as the exercise reference
+        check(win("AAPL", "2026-12-04") == (ny("2026-12-04 16:00"), ny("2026-12-04 16:15"), True), "AAPL: 4:00-4:15 p.m. window")
+        check(win("SPY", "2026-12-04") == (ny("2026-12-04 16:00"), ny("2026-12-04 16:15"), True), "SPY: 4:00-4:15 p.m. window")
         check(main.trade_end("SPY", "2026-12-04")["exercise_ref"] == ny("2026-12-04 16:00"), "default exercise reference: the 4 p.m. close")
         # exchange calendar: early closes and holidays
-        check(te("SPY", "2026-11-27") == (ny("2026-11-27 13:15"), True), "day after Thanksgiving: SPY options 1:15 p.m.")
-        check(te("AAPL", "2026-12-24") == (ny("2026-12-24 13:00"), True), "Christmas Eve: 1 p.m. close")
-        check(te("AAPL", "2027-03-26") == (ny("2027-03-25 16:00"), True), "Good Friday expiry: previous session")
-        check(te("AAPL", "2027-06-18") == (ny("2027-06-17 16:00"), True), "Juneteenth observed Friday: previous session")
-        # index series: cutoff unknown, but never later than... the earliest plausible one is the session before
-        for sym in ("SPX261218C05000000", "SPXW261202C05000000", None):
+        check(win("SPY", "2026-11-27") == (ny("2026-11-27 13:00"), ny("2026-11-27 13:15"), True), "day after Thanksgiving: 1:00-1:15 p.m.")
+        check(win("AAPL", "2026-12-24")[0] == ny("2026-12-24 13:00"), "Christmas Eve: 1 p.m. close")
+        check(win("AAPL", "2027-03-26")[0] == ny("2027-03-25 16:00"), "Good Friday expiry: previous session")
+        check(win("AAPL", "2027-06-18")[0] == ny("2027-06-17 16:00"), "Juneteenth observed Friday: previous session")
+        # index series: PM (SPXW, XSP) trade on expiry day like equities; AM (SPX) or unresolved:
+        # upper bound unknown, earliest = the session before
+        check(win("^SPX", "2026-12-18", "SPXW261218C05000000") == (ny("2026-12-18 16:00"), ny("2026-12-18 16:15"), True)
+              and main.trade_end("^SPX", "2026-12-18", "SPXW261218C05000000")["exercise_ref"] == ny("2026-12-18 16:00"), "SPXW: expiry-day window")
+        check(win("^XSP", "2026-12-02", "XSP261202P00500000")[2] is True, "XSP is PM-settled")
+        for sym in ("SPX261218C05000000", None):
             s = main.trade_end("^SPX", "2026-12-18", sym)
             check(s["trade_end"] is None and s["trade_end_known"] is False and s["exercise_ref"] is None
-                  and s["trade_end_earliest"] == ny("2026-12-17 16:00"), f"index schedule for {sym}: {s}")
-        check(main.trade_end("^SPX", "2026-12-07")["trade_end_earliest"] == ny("2026-12-04 16:00"), "Monday expiry: earliest is Friday")
+                  and s["trade_end_earliest"] == ny("2026-12-17 16:00"), f"AM/unresolved index schedule for {sym}: {s}")
+        check(main.trade_end("^SPX", "2026-12-07", "SPX261207C05000000")["trade_end_earliest"] == ny("2026-12-04 16:00"), "Monday expiry: earliest is Friday")
         check(main.trade_end("^SPX", "2026-11-30")["trade_end_earliest"] == ny("2026-11-27 13:00"), "earliest after an early close")
+        # contract terms on every row
+        check(main.contract_terms("^SPX", "SPX261218C05000000") == {"series": "SPX", "settlement": "AM", "exercise_style": "european"}
+              and main.contract_terms("^SPX", "SPXW261218C05000000")["settlement"] == "PM"
+              and main.contract_terms("AAPL", "AAPL261218C00200000")["exercise_style"] == "american"
+              and main.contract_terms("^SPX", None)["exercise_style"] is None, "series, settlement and exercise style")
         # deliverable: standard roots only
         check(main.deliverable_ok("AAPL", "AAPL261218C00200000") and main.deliverable_ok("BRK-B", "BRKB261218C00500000")
               and main.deliverable_ok("^SPX", "SPXW261202C05000000") and main.deliverable_ok("^SPX", "SPX261218C05000000"),

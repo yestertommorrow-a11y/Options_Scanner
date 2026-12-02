@@ -19,10 +19,10 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
 
-from market_calendar import (equity_option_cutoff, last_trading_day, market_open_at, option_close,
+from market_calendar import (equity_option_cutoff, last_trading_day, market_open_at, option_close_latest,
                              previous_session, session_close)
 from scanner_core import (BUCKETS, DIVIDEND_YIELD, MAX_DTE, MODES, RISK_FREE_RATE, TICKER_RE,  # noqa: F401
-                          INDEX_ROOTS, ScanConfig, deliverable_ok, fetch_chain, series_root,  # noqa: F401
+                          INDEX_ROOTS, ScanConfig, contract_terms, deliverable_ok, fetch_chain, series_root,  # noqa: F401
                            format_summary, normalize_ticker, run_scans,
                           validate_settings)
 
@@ -68,23 +68,26 @@ def _ms(ts) -> int:
 
 
 def trade_end(ticker: str, expiry: str, symbol=None) -> dict:
-    """When the contract stops trading and when its payoff is fixed (epoch ms).
+    """When the contract stops trading, as a range, and the closing exercise reference (epoch ms).
 
-    trade_end / trade_end_known: last trading moment. Equity/ETF options: the product's option
-    close on the expiry session (4 p.m. ET, 4:15 for SPY/QQQ/IWM/DIA; 1 p.m. / 1:15 on early-close
-    days; the previous session when the exchange is shut). Index options: unknown (series-specific).
-    trade_end_earliest: for an unknown cutoff, the earliest plausible one (an AM-settled series'
-    last session is the one before expiry), so stale quotes aren't shown as tradable after it.
-    exercise_ref: the expiry-day closing price time (equity/ETF: the underlying's close), which sets
-    the DEFAULT exercise decision for these American-style options; holders may still give contrary
-    instructions until their broker's deadline, so it is not a fixed payoff. None if unknown.
+    trade_end_earliest .. trade_end: the last trading moment lies in this window. Equity/ETF and
+    PM-settled index options: from the expiry session's close (4 p.m. ET, 1 p.m. on early closes;
+    the previous session when the exchange is shut) to 15 minutes later (products on Cboe's
+    extended session). trade_end_known: True when that upper bound is known. AM-settled index
+    series (or an unresolved one): upper bound unknown, earliest = the close of the session
+    before expiry.
+    exercise_ref: the expiry-day close. For American equity/ETF options it sets the DEFAULT exercise
+    decision (holders may instruct otherwise until their broker's deadline); for PM index series it
+    fixes the cash settlement. None for AM series (settled on the next morning's opening print).
     """
+    close = equity_option_cutoff(expiry)
     if ticker.lstrip("^").upper() in INDEX_ROOTS:
-        earliest = session_close(previous_session(last_trading_day(expiry)))
-        return {"trade_end": None, "trade_end_known": False, "trade_end_earliest": _ms(earliest), "exercise_ref": None}
-    base = ticker.lstrip("^").upper()
-    return {"trade_end": _ms(option_close(expiry, base)), "trade_end_known": True,
-            "trade_end_earliest": None, "exercise_ref": _ms(equity_option_cutoff(expiry))}
+        terms = contract_terms(ticker, symbol)
+        if terms["settlement"] != "PM":
+            earliest = session_close(previous_session(last_trading_day(expiry)))
+            return {"trade_end": None, "trade_end_known": False, "trade_end_earliest": _ms(earliest), "exercise_ref": None}
+    return {"trade_end": _ms(option_close_latest(expiry)), "trade_end_known": True,
+            "trade_end_earliest": _ms(close), "exercise_ref": _ms(close)}
 
 
 def _chart_chain(chain) -> tuple[list, list]:
@@ -101,6 +104,11 @@ def _chart_chain(chain) -> tuple[list, list]:
     # option-implied price (it differs from the summary expiry's) and its own strike window.
     expiries = []
     for (e, dte), g in chain.assign(e=exp).groupby(["e", "dte"], sort=False):
+        # One settlement series per expiry here too (SPXW over SPX when both are listed), so the
+        # chart's price and ATM IV never blend contracts that settle at different times.
+        if "series" in g and g["series"].nunique() > 1:
+            pm = g["series"].fillna("").str.endswith(("W", "P"))
+            g = g[pm] if pm.any() else g[g["series"] == g["series"].value_counts().index[0]]
         spot = float(g["spot_used"].iloc[0])
         atm_k = g.loc[(g["strike"] - spot).abs().idxmin(), "strike"]
         atm_iv = float(g.loc[g["strike"] == atm_k, "iv"].mean())
@@ -157,6 +165,7 @@ def scan(
         if rec["expiry"]:
             rec.update(trade_end(ticker, rec["expiry"], rec.get("contractSymbol")))
         rec["deliverable_ok"] = deliverable_ok(ticker, rec.get("contractSymbol"))
+        rec.update(contract_terms(ticker, rec.get("contractSymbol")))
         rows.append({k: _clean(v) for k, v in rec.items()})
 
     return {

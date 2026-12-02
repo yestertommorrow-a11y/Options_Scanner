@@ -90,16 +90,16 @@ def previous_session(d) -> pd.Timestamp:
     return day
 
 
-# Options on these broad-based index ETFs keep trading until 4:15 p.m. ET (1:15 p.m. on early-close
-# days), 15 minutes after the underlying's close. Every other equity/ETF option stops at the close.
-LATE_CLOSE_ETFS = {"SPY", "QQQ", "IWM", "DIA"}
+# Which products' expiring options keep trading after the close changes over time (Cboe's
+# extended-session list covers some ETFs and single stocks, up to 4:15 p.m. ET or 1:15 on early
+# closes) and isn't available here. So the cutoff is a RANGE: no earlier than the underlying's
+# close, no later than 15 minutes after it.
 LATE_CLOSE = pd.Timedelta(minutes=15)
 
 
-def option_close(expiry, underlying: str) -> pd.Timestamp:
-    """When an expiring equity/ETF option stops trading (product-specific)."""
-    close = equity_option_cutoff(expiry)
-    return close + LATE_CLOSE if underlying.upper() in LATE_CLOSE_ETFS else close
+def option_close_latest(expiry) -> pd.Timestamp:
+    """Latest moment any expiring equity/ETF option can still trade (close + 15 minutes)."""
+    return equity_option_cutoff(expiry) + LATE_CLOSE
 
 
 def market_open_at(ts) -> bool:

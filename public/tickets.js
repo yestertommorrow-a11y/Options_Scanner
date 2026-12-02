@@ -46,7 +46,7 @@
     const now = nowMs(d);
     let best = d && fin(d.asof) && d.asof + FRESH_MS(d) > now ? d.asof + FRESH_MS(d) : null;  // freshness deadline
     for (const r of rows)
-      for (const t of [r.trade_end, r.trade_end_earliest])
+      for (const t of [r.trade_end, r.trade_end_earliest, r.exercise_ref])
         if (fin(t) && t > now && (best == null || t < best)) best = t;
     return best;
   }
@@ -89,17 +89,27 @@
   // A premium must sit between the contract's intrinsic value and the most it could ever be worth
   // (a call never above the stock, a put never above the strike). Checked on the contract's OWN
   // quote, because a paired IV (borrowed from the out-of-the-money option) says nothing about it.
-  function premiumBoundsReason(row, S) {
+  // The floor depends on exercise style: an American option is worth at least its exercise value
+  // now; a European one (index options) only the DISCOUNTED value at expiry, which can be lower
+  // (a deep put at 6,600 on a 6,000 index, 90 days at 4.5%: about $527, not $600). When the style
+  // is unknown the European floor is used, since it holds for both.
+  function premiumBoundsReason(row, S, d) {
     const K = row.strike, mid = row.mid, isCall = row.type === "call";
     if (!(fin(S) && S > 0 && fin(K) && fin(mid))) return "";
     // One or two quote ticks of slack only: a spot-scaled allowance let a whole quote sit below
     // intrinsic value (e.g. a $595 call quoted $2.00/$2.20 with the stock at $600).
     const tol = 0.02;
-    const cap = isCall ? S : K, intr = Math.max(isCall ? S - K : K - S, 0);
+    const cap = isCall ? S : K;
+    const american = row.exercise_style === "american";
+    const T = Math.max(row.dte, 0.5) / 365, r = d && fin(d.r) ? d.r : 0, q = d && fin(d.q) ? d.q : 0;
+    const floor = american ? Math.max(isCall ? S - K : K - S, 0)
+      : Math.max(isCall ? S * Math.exp(-q * T) - K * Math.exp(-r * T) : K * Math.exp(-r * T) - S * Math.exp(-q * T), 0);
     if (mid > cap + tol)
       return `The quoted price (${usd(mid, 2)}) is more than the ${isCall ? "stock itself costs" : "strike pays out"} (${usd(cap, 2)}), which no option can be worth: almost certainly a data error.`;
-    if (mid < intr - tol)
-      return `The quoted price (${usd(mid, 2)}) is below the ${usd(intr, 2)} the option is already worth if exercised, which almost always means a data error.`;
+    if (mid < floor - tol)
+      return american
+        ? `The quoted price (${usd(mid, 2)}) is below the ${usd(floor, 2)} the option is already worth if exercised, which almost always means a data error.`
+        : `The quoted price (${usd(mid, 2)}) is below ${usd(floor, 2)}, the least a European option can be worth (its exercise value at expiry, discounted to today), which almost always means a data error.`;
     return "";
   }
 
@@ -121,8 +131,10 @@
       return { ok: false, reason: "The server didn't say when this contract stops trading, so it isn't shown as tradable." };
     if (nowMs(d) - d.asof > FRESH_MS(d))
       return { ok: false, reason: `These quotes were fetched ${Math.round((nowMs(d) - d.asof) / 60000)} minutes ago, so they are too old to show as a cost to enter. Press Fetch & Scan for current prices.` };
-    if (row.trade_end_known === false && fin(row.trade_end_earliest) && nowMs(d) >= row.trade_end_earliest)
-      return { ok: false, reason: `This index series may have stopped trading ${etTime(row.trade_end_earliest)} (series settled at the next morning's open stop the session before), and its exact cutoff isn't verified, so it isn't shown as tradable.` };
+    if (fin(row.trade_end_earliest) && nowMs(d) >= row.trade_end_earliest)
+      return { ok: false, reason: row.trade_end_known === false
+        ? `This index series may have stopped trading ${etTime(row.trade_end_earliest)} (series settled at the next morning's open stop the session before), and its exact cutoff isn't verified, so it isn't shown as tradable.`
+        : `Trading may have stopped ${etTime(row.trade_end_earliest)}: most expiring options stop at the close, and only products on the exchange's extended session trade until ${etTime(row.trade_end)}. Which ones isn't verified here, so it isn't shown as tradable in that window.` };
     if (row.quote === "crossed" || row.iv_source === "crossed")
       return { ok: false, reason: "Crossed quote (bid above ask), so there is no tradable price." };
     if (row.iv_source === "rejected")
@@ -133,7 +145,7 @@
       return { ok: false, reason: "No IV could be derived from the quotes, so the model figures would rest on Yahoo's estimate." };
     if (!(fin(row.mid) && row.mid > 0 && fin(row.iv) && row.iv > 0))
       return { ok: false, reason: "No usable price for this contract." };
-    const bad = premiumBoundsReason(row, row.spot_used ?? (d && d.summary ? d.summary.spot : null));
+    const bad = premiumBoundsReason(row, row.spot_used ?? (d && d.summary ? d.summary.spot : null), d);
     if (bad) return { ok: false, reason: bad };
     return { ok: true, reason: "" };
   }
@@ -169,7 +181,7 @@
     // gives no usable share: melt is unknown.
     // Snapshot taken at or after the closing reference (SPY options trade until 4:15): the close is
     // in, and what is left depends on after-hours moves and exercise instructions: no melt claim.
-    const pastRef = hl != null && hl <= 0;
+    const pastRef = (hl != null && hl <= 0) || (fin(row.exercise_ref) && nowMs(d) >= row.exercise_ref);
     const atExpiry = hl != null && hl > 0 && hl <= 24;
     // With a day or less left and no known settlement time (index series: some settle at the next
     // morning's open), the last-day decay can't be placed in time, so it is withheld.
@@ -180,6 +192,12 @@
       : tvNow > 1e-9 ? Math.max(0, Math.min(1, (tvNow - Math.max(tvTomorrow, 0)) / tvNow))
       : tv > 0.005 ? null : 0;
     const dayChange = meltShare == null ? null : -meltShare * tv * 100;
+    // Odds need the price-movement horizon to expiry. After the closing exercise reference the price
+    // that decides the payoff is (by default) already in, and an index series with a day or less and
+    // no known settlement time has no reliable horizon: the model odds are withheld in both cases.
+    const oddsWhy = pastRef ? "the expiry-day closing price that decides the payoff is already in"
+      : horizonUnknown || (row.trade_end_known === false && row.dte <= 1)
+      ? "its settlement time isn't known (some index series settle at the next morning's open)" : "";
     const meltWhy = meltShare != null ? "" : pastRef
       ? "the closing price that sets the default exercise decision is already in; what's left depends on after-hours moves and exercise instructions"
       : horizonUnknown
@@ -188,7 +206,7 @@
     return {
       S, K, isCall, mid, T, days: Math.max(row.dte, 0), hoursLeft: hl, byExpiry: atExpiry, meltWhy,
       cost: mid * 100, maxLoss: mid * 100, be, move: be / S - 1,
-      pProfit: isCall ? pUp : (be > 0 ? 1 - pUp : 0),
+      pProfit: oddsWhy ? null : isCall ? pUp : (be > 0 ? 1 - pUp : 0), oddsWhy,
       theta: dayChange,                     // $ per contract over the next day, <= 0, |.| <= time value; null = unknown
       thetaPct: dayChange == null ? null : dayChange / (mid * 100),    // share of the quoted premium
       tv: tv * 100, tvShare: Math.min(1, tv / mid),
@@ -251,14 +269,15 @@
       else lines.push(`Like paying $${(cents / 100).toFixed(2)} for a dollar of protection, the way people overpay for flood insurance after the river rises. Sellers of rich options collect that extra; buyers need a bigger move to win.`);
     }
     if (row.bucket === "Lotto")
-      lines.push(`Like a lottery ticket: cheap at ${usd(t.cost)}, and the model gives it about ${pc(t.pProfit)} chance of finishing past break-even. ` +
+      lines.push(`Like a lottery ticket: cheap at ${usd(t.cost)}` + (t.pProfit == null ? ". " : `, and the model gives it about ${pc(t.pProfit)} chance of finishing past break-even. `) +
         (t.halfLost != null ? `If ${und} stays put, about ${pc(t.halfLost)} of the time value melts in the first half of the ${t.days <= 1 ? "time" : t.days + " days"} left, so the move has to come soon.` : ""));
     else if (row.bucket === "Directional")
       lines.push(`Like riding alongside the stock with a smaller deposit: it moves about half as much as ${und}, but the ice cube still melts ${t.theta != null && t.theta < -0.5 ? meltWords(t) : "every day"} while you wait.`);
     else if (row.bucket === "Deep ITM")
       lines.push(`Like owning the stock on a deposit: it moves almost dollar for dollar with ${und}, and most of the price is real value rather than melting time value.`);
     else if (row.bucket === "Sensible")
-      lines.push(`Like a bet that only pays if ${und} moves ${sgnPc(t.move)} by expiry: the model gives that about ${pc(t.pProfit)}, and the clock is against it.`);
+      lines.push(`Like a bet that only pays if ${und} moves ${sgnPc(t.move)} by expiry` +
+        (t.pProfit == null ? ", and the clock is against it." : `: the model gives that about ${pc(t.pProfit)}, and the clock is against it.`));
     if (t.tollPct != null && t.tollPct > 0.05)
       lines.push(`Toll booth: buying at the ask and selling at the bid costs about ${usd(t.toll)} (${pc(t.tollPct, 1)}) before you've made a cent, like a currency exchange's buy/sell gap.`);
     return lines.slice(0, 2);
@@ -282,6 +301,9 @@
       const head = el("div", "t-head", card);
       const left = el("div", "", head);
       el("div", "t-title", left, `${d.ticker} ${usd(row.strike, row.strike % 1 ? 2 : 0)} ${row.type} · ${row.expiry} (${row.dte === 0 ? "expires today" : row.dte === 1 ? "1 day" : row.dte + " days"})`);
+      if (row.contractSymbol) el("div", "t-series", left, `${row.contractSymbol} · ` + ({
+        AM: "AM-settled (next morning's opening print)", PM: "PM-settled (expiry-day close)", physical: "settles in shares" }[row.settlement] || "settlement unknown") +
+        (row.exercise_style ? ` · ${row.exercise_style === "european" ? "European" : "American"}` : ""));
       if (t) el("div", "t-bet", left, t.isCall ? `Bet: ${d.ticker} above ${usd(t.be, 2)} at expiry` : `Bet: ${d.ticker} below ${usd(t.be, 2)} at expiry`);
       const chipRow = el("div", "t-chips", head);
       for (const c of chips(row)) {
@@ -302,7 +324,8 @@
       metric(d.market_open === false ? "Cost at last session's quote" : "Cost to enter (indicative)", usd(t.cost));
       metric("Most you can lose", usd(t.maxLoss), "neg");
       metric("Move to break even", sgnPc(t.move));
-      metric("Model chance of profit", pc(t.pProfit));
+      metric("Model chance of profit", t.pProfit == null ? "n/a" : pc(t.pProfit));
+      if (t.pProfit == null) el("p", "t-snap", card, `No model odds: ${t.oddsWhy}.`);
 
       const melt = el("div", "t-melt", card);
       const top = el("div", "t-row", melt);

@@ -38,7 +38,7 @@ const timed = (hours, known = true) => ({ trade_end: NOW + hours * H, trade_end_
 const dataNow = { ...data, asof: NOW, clock: () => NOW };   // clock pinned: real time is past these cutoffs
 const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, dte: 30, spot_used: 100, spot_source: "parity",
   bid: 1.95, ask: 2.05, last: 2, quote: "live", iv_source: "mid", spread_pct: 5, signal: "UOA 2.0x", bucket: "Sensible",
-  delta: 0.3, edge_pct: null, theo: null, deliverable_ok: true, trade_end_known: true }, o,
+  delta: 0.3, edge_pct: null, theo: null, deliverable_ok: true, trade_end_known: true, exercise_style: "american" }, o,
   // default cutoff: dte days ahead (half a day for 0DTE), matching the model's T = max(dte, 0.5) / 365
   "trade_end" in o || "trade_end_earliest" in o ? {} : { trade_end: NOW + Math.max(o.dte ?? 30, 0.5) * 24 * H });
 
@@ -400,6 +400,50 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   check(/ScanTickets\.render\(/.test(rt) && !/ScanTickets\.render\(/.test(fn), "renderTickets itself draws the cards (refreshTimed only re-calls it)");
   const sw = (html.match(/function showWorking\(r\) \{[\s\S]*?\n\}/) || [""])[0];
   check(/ticketStatus\(r, data\)/.test(sw) && /Historical snapshot/.test(sw), "worked example marks an expired / stale contract's figures as historical");
+}
+
+// 27. REVIEW 9, FINDING 1 (high): no model odds once the exercise reference has passed, or with an unknown horizon
+{
+  const r0 = row({ dte: 0, strike: 101, mid: 1.2, trade_end: NOW + 6.25 * H, trade_end_earliest: NOW + 6 * H, exercise_ref: NOW + 6 * H });
+  const before = T.ticket(r0, { ...data, asof: NOW + 5.9 * H, clock: () => NOW + 5.9 * H });
+  check(before && before.pProfit != null, "odds shown before the closing reference");
+  const lateNow = { ...data, asof: NOW + 5.9 * H, clock: () => NOW + 6.1 * H };   // snapshot 5 min before, viewed 6 min after
+  check(!T.ticketStatus(r0, lateNow).ok, "after the close, inside the 4:00-4:15 window: not shown as tradable");
+  const tLate = T.ticket(r0, { ...lateNow, clock: () => NOW + 5.95 * H, asof: NOW + 5.95 * H });
+  check(tLate && tLate.pProfit != null, "still before the reference: odds");
+  // reference passed (window not yet relevant because earliest is later in this artificial row)
+  const r1 = row({ dte: 0, strike: 101, mid: 1.2, trade_end: NOW + 6.25 * H, trade_end_earliest: NOW + 6.2 * H, exercise_ref: NOW + 6 * H });
+  const t1 = T.ticket(r1, { ...data, asof: NOW + 5.9 * H, clock: () => NOW + 6.1 * H });
+  check(t1 && t1.pProfit === null && /closing price that decides the payoff/.test(t1.oddsWhy), `odds withheld after the reference: ${t1 && t1.oddsWhy}`);
+  check(!/model gives/.test(T.analogies(row({ ...r1, bucket: "Lotto" }), t1, data).join(" ")), "no odds in the analogies either");
+  check(T.nextCutoff([r1], { ...data, asof: NOW + 5.9 * H, clock: () => NOW + 5.95 * H }) === NOW + 6 * H, "redraw at the exercise reference");
+  const idx1 = row({ dte: 1, trade_end: null, trade_end_known: false, trade_end_earliest: NOW + 5 * H });
+  check(T.ticket(idx1, data).pProfit === null, "index series with a day left and unknown settlement: no odds");
+  check(T.ticket(row({ dte: 5, trade_end: null, trade_end_known: false, trade_end_earliest: NOW + 90 * H }), data).pProfit != null,
+        "index series further out: odds shown");
+}
+// 28. REVIEW 9, FINDING 3: European floor is the discounted exercise value, not the immediate one
+{
+  const d6k = { ...data, r: 0.045, q: 0, summary: { spot: 6000 } };
+  const eu = (mid, style) => row({ type: "put", strike: 6600, spot_used: 6000, mid, bid: mid - 0.5, ask: mid + 0.5, dte: 90, iv: 0.2,
+    iv_source: "pair", delta: -0.9, exercise_style: style, trade_end: NOW + 90 * 24 * H });
+  check(T.ticketStatus(eu(530, "european"), d6k).ok, "European put at $530 (floor ~$527) is valid");
+  check(/least a European option can be worth/.test(T.ticketStatus(eu(520, "european"), d6k).reason), "European put below its discounted floor rejected");
+  check(/already worth if exercised/.test(T.ticketStatus(eu(530, "american"), d6k).reason), "American put below immediate exercise value rejected");
+  check(T.ticketStatus(eu(530, null), d6k).ok, "unknown style: the weaker (European) floor, never a false data-error verdict");
+}
+// 29. REVIEW 9, FINDING 4: the 4:00-4:15 window is "may have stopped", not "ended"
+{
+  const eq = row({ dte: 0, trade_end: NOW + 6.25 * H, trade_end_earliest: NOW + 6 * H, exercise_ref: NOW + 6 * H });
+  const at = mins => ({ ...data, asof: NOW + 6 * H + mins * 60000 - 60000, clock: () => NOW + 6 * H + mins * 60000 });
+  const s5 = T.ticketStatus(eq, at(5));
+  check(!s5.ok && /may have stopped/.test(s5.reason) && /extended session/.test(s5.reason) && !/contract ended/.test(s5.reason), `4:05 p.m.: ${s5.reason}`);
+  check(/Trading in this contract ended/.test(T.ticketStatus(eq, at(16)).reason), "after 4:15 p.m.: ended");
+}
+// 30. the card names the actual contract and its settlement
+{
+  const src = fs.readFileSync(path.join(root, "public", "tickets.js"), "utf8");
+  check(/row\.contractSymbol\) el\("div", "t-series"/.test(src) && /AM-settled/.test(src) && /PM-settled/.test(src), "series and settlement shown on the card");
 }
 
 if (fails.length) {

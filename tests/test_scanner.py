@@ -278,7 +278,7 @@ def test_standard_only():
     check(sc.deliverable_ok("BRK-B", "BRKB261218C00500000") and sc.deliverable_ok("^SPX", "SPXW261202C05000000")
           and not sc.deliverable_ok("AAPL", "AAPL1261218C00200000") and not sc.deliverable_ok("SPY", None),
           "deliverable classification")
-    # REVIEW 8, FINDING 2: SPX (AM-settled) and SPXW (PM-settled) on one expiry are never pooled
+    # REVIEW 9, FINDING 2: SPX (AM) and SPXW (PM) on one expiry are BOTH kept, and priced separately
     idx = synthetic_chain(1, 100.0)
     exp = pd.to_datetime(idx["expiry"]).dt.strftime("%y%m%d")
     tail = idx["type"].str[0].str.upper() + (idx["strike"] * 1000).round().astype(int).astype(str).str.zfill(8)
@@ -286,13 +286,19 @@ def test_standard_only():
     first = idx["expiry"].iloc[0]
     am = idx[idx["expiry"] == first].assign(contractSymbol=lambda f: "SPX" + exp[f.index] + tail[f.index])
     am[["bid", "ask", "lastPrice"]] = am[["bid", "ask", "lastPrice"]] * 1.5  # a different settlement, priced differently
-    am_only = idx[idx["expiry"] != first].head(4).assign(contractSymbol=lambda f: "SPX" + exp[f.index] + tail[f.index])
-    kept, n = sc.standard_only(pd.concat([pm, am, am_only], ignore_index=True), "^SPX")
-    roots = kept.groupby("expiry")["contractSymbol"].apply(lambda c: set(c.map(sc.series_root)))
-    check(all(len(r) == 1 for r in roots), f"one settlement series per expiry: {roots.to_dict()}")
-    check(roots[first] == {"SPXW"} and n == len(am) + len(am_only), f"PM series kept when both are listed; dropped {n}")
-    solo = sc.standard_only(idx[idx["expiry"] == first].assign(contractSymbol=lambda f: "SPX" + exp[f.index] + tail[f.index]), "^SPX")[0]
-    check(len(solo) and set(solo["contractSymbol"].map(sc.series_root)) == {"SPX"}, "an expiry with only the AM series keeps it")
+    mixed = pd.concat([pm, am], ignore_index=True)
+    kept, n = sc.standard_only(mixed, "^SPX")
+    check(n == 0 and len(kept) == len(mixed), f"no valid series is discarded (dropped {n})")
+    both = sc.prepare_by_series(kept, 100.0, TODAY)
+    alone = sc.prepare_by_series(pm, 100.0, TODAY)
+    key = ["expiry", "type", "strike"]
+    w = both[both["series"] == "SPXW"].sort_values(key).reset_index(drop=True)
+    a = alone.sort_values(key).reset_index(drop=True)
+    check(len(w) == len(a) and np.allclose(w["spot_used"], a["spot_used"]) and np.allclose(w["iv"], a["iv"], equal_nan=True)
+          and (w["iv_source"].to_numpy() == a["iv_source"].to_numpy()).all(),
+          "SPXW prices, IVs and pairing are unchanged by SPX quotes on the same expiry")
+    check(set(both["series"].dropna()) == {"SPX", "SPXW"}, "each row keeps its series")
+    check(sc.primary_series(both, "^SPX") == "SPXW", "summary built from the PM series when both are listed")
     nosym, n = sc.standard_only(raw.drop(columns="contractSymbol"), "TEST")
     check(n == 0 and len(nosym) == len(raw), "no symbol column: rows kept (flagged unverified by the API)")
 

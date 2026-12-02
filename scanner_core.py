@@ -222,19 +222,48 @@ def standard_only(raw: pd.DataFrame, ticker: str) -> tuple[pd.DataFrame, int]:
     if "contractSymbol" not in raw:
         return raw, 0
     ok = raw["contractSymbol"].map(lambda s: deliverable_ok(ticker, s)).astype(bool)
-    kept = raw[ok].copy()
-    # Index roots on one expiry can settle at different times (SPX at the open, SPXW at the close),
-    # so their quotes must never be averaged, paired or fitted together. Keep one series per
-    # expiry: the PM-settled one (root ends in W or P) when both are listed.
-    if ticker.lstrip("^").upper() in INDEX_ROOTS and len(kept):
-        base = ticker.lstrip("^").upper()
-        root = kept["contractSymbol"].map(series_root).fillna("")
-        pm = (root != base) & root.str.endswith(("W", "P"))
-        has_pm = pm.groupby(kept["expiry"]).transform("any")
-        single = ~has_pm | pm
-        kept = kept[single]
-    kept = kept.reset_index(drop=True)
+    kept = raw[ok].reset_index(drop=True)
     return kept, int(len(raw) - len(kept))
+
+
+# Index series that settle on the next morning's opening print (the rest settle at the close).
+AM_SETTLED = {"SPX", "NDX", "RUT", "VIX", "VIXW", "DJX"}
+# Index options are European-style (no early exercise) except OEX.
+AMERICAN_INDEX = {"OEX"}
+
+
+def contract_terms(ticker: str, symbol) -> dict:
+    """Series root, settlement and exercise style of one contract (None when unknown)."""
+    root = series_root(symbol)
+    if ticker.lstrip("^").upper() not in INDEX_ROOTS:
+        return {"series": root, "settlement": "physical", "exercise_style": "american"}
+    if root is None:
+        return {"series": None, "settlement": None, "exercise_style": None}
+    return {"series": root, "settlement": "AM" if root in AM_SETTLED else "PM",
+            "exercise_style": "american" if root in AMERICAN_INDEX else "european"}
+
+
+def prepare_by_series(raw: pd.DataFrame, spot: float, today=None) -> pd.DataFrame:
+    """prepare_chain run separately for each contract series, so contracts that settle at
+    different times (SPX at the open, SPXW at the close, same expiry and strike) are never
+    averaged, paired or fitted together. Each row keeps its `series` root."""
+    if "contractSymbol" not in raw:
+        return prepare_chain(raw, spot, today)
+    series = raw["contractSymbol"].map(series_root).fillna("")
+    parts = [prepare_chain(g.assign(series=s or None), spot, today) for s, g in raw.groupby(series, sort=True)]
+    parts = [p for p in parts if not p.empty]
+    return pd.concat(parts, ignore_index=True) if parts else prepare_chain(raw.iloc[:0], spot, today)
+
+
+def primary_series(chain: pd.DataFrame, ticker: str):
+    """The series the ticker-level summary is built from: the PM index series (SPXW) when listed,
+    else the most common one. None when the chain carries no series."""
+    if "series" not in chain or chain["series"].isna().all():
+        return None
+    counts = chain["series"].value_counts()
+    base = ticker.lstrip("^").upper()
+    pm = [s for s in counts.index if s != base and str(s).endswith(("W", "P"))]
+    return pm[0] if pm else counts.index[0]
 
 
 def fetch_chain(ticker: str, min_dte: int, max_dte: int, max_expiries: int = 12):
@@ -289,10 +318,14 @@ def fetch_chain(ticker: str, min_dte: int, max_dte: int, max_expiries: int = 12)
     if raw.empty:
         raise ValueError(f"Yahoo returned only adjusted or non-standard contracts for '{ticker}'.")
 
-    chain = prepare_chain(raw, spot, today)
-    summary = summarize(chain, spot, hist["Close"])
+    chain = prepare_by_series(raw, spot, today)
+    main_series = primary_series(chain, ticker)
+    base = chain if main_series is None else chain[chain["series"] == main_series]
+    summary = summarize(base, spot, hist["Close"])
     summary.update(coverage(chain, returned, len(in_window)))
     summary["nonstandard_dropped"] = dropped
+    summary["series"] = main_series
+    summary["series_list"] = sorted(chain["series"].dropna().unique().tolist()) if "series" in chain else []
     return spot, chain, summary
 
 
