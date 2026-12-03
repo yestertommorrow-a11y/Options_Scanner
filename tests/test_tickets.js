@@ -594,7 +594,7 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   check(tv && tv.halfLost === null && !/melts in the first half/.test(T.analogies(vix, tv, data).join(" ")), "VIX: no half-life decay claim");
   const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
   const sw = (html.match(/function showWorking\(r\) \{[\s\S]*?\n\}/) || [""])[0];
-  check(/r\.forward_priced === true && r\.spot_source !== "parity"/.test(sw) && /Model steps withheld/.test(sw) &&
+  check(/const gap = ScanTickets\.modelGap\(r, data\)/.test(sw) && /Model steps withheld/.test(sw) &&
         sw.indexOf("Model steps withheld") < sw.indexOf("ScanCharts.contract"), "VIX worked example: quote steps only, no model chart");
 
   // shared IV/RV classification, boundaries included
@@ -795,6 +795,30 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   const src = fs.readFileSync(path.join(root, "public", "tickets.js"), "utf8");
   check(/VRO, a special opening quotation on expiry morning/.test(src) && /not spot VIX/.test(src), "VIX bet names VRO, not spot VIX");
   check(/Move from the implied forward \(\$\{usd\(row\.forward_level, 2\)\}\)/.test(src), "move labelled with the implied forward level");
+}
+
+// 45. REVIEW 21
+{
+  // (2) after the regular close, figures are labelled a snapshot at the close; redraw at the close
+  const close = NOW + 6 * H;
+  const before = { ...data, asof: NOW, session_close: close, clock: () => close - 60000 };
+  const after = { ...before, clock: () => close + 5 * 60000, asof: close - 5 * 60000 };
+  check(!T.afterClose(before) && T.afterClose(after), "afterClose flips at the session close");
+  check(T.nextCutoff([], { ...data, session_close: close, clock: () => NOW }) === close, "the page redraws at the close");
+  const src = fs.readFileSync(path.join(root, "public", "tickets.js"), "utf8");
+  check(/afterClose\(d\) \? `Snapshot at the /.test(src), "ticket cost relabelled as a snapshot at the close");
+
+  // (3) the worked example uses the ticket's horizon check (one-day AM-settled index contract)
+  const am = row({ dte: 1, trade_end: null, trade_end_known: false, trade_end_earliest: NOW + 5 * H, exercise_style: "european" });
+  check(/settlement time isn't known/.test(T.modelGap(am, data)), "modelGap: unknown settlement horizon");
+  check(/expires today/.test(T.modelGap(row({ dte: 0, trade_end: undefined, exercise_ref: undefined, trade_end_known: true }), data)),
+        "modelGap: same-day contract without a settlement time");
+  check(T.modelGap(row({}), data) === "", "ordinary contract: model steps shown");
+  check(/VIX future/.test(T.modelGap(row({ forward_priced: true, spot_source: "quote" }), data)), "modelGap: VIX without a forward");
+  const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
+  const sw = (html.match(/function showWorking\(r\) \{[\s\S]*?\n\}/) || [""])[0];
+  check(sw.indexOf("if (gap) {") > -1 && sw.indexOf("if (gap) {") < sw.indexOf('add("3. Intrinsic') && sw.indexOf("if (gap) {") < sw.indexOf("ScanCharts.contract("),
+        "the gap check runs before any model step or model chart");
 }
 
 if (fails.length) {

@@ -752,11 +752,14 @@ def summarize(chain: pd.DataFrame, spot: float, closes: pd.Series | None = None)
     # Provider evidence of quote age: Yahoo sends no quote time, but it does send each contract's
     # last trade time. The latest trade within 2% of the price is the freshest proof these
     # near-the-money quotes belong to a live market.
+    # The evidence must come from the EXACT contracts behind ATM IV: the call and put at the ATM
+    # strike (a paired IV comes from the out-of-the-money one of these two). The OLDEST of their
+    # last trades is what counts, so one fresh leg can't vouch for a stale one, and a missing trade
+    # means no evidence at all.
     if "lastTradeDate" in e:
-        near = e[(e["strike"] / spot - 1).abs() <= 0.02]
-        lt = pd.to_datetime(near["lastTradeDate"], utc=True, errors="coerce").dropna()
-        if len(lt):
-            out["atm_last_trade"] = float(lt.max().timestamp())
+        lt = pd.to_datetime(at["lastTradeDate"], utc=True, errors="coerce")
+        if len(lt) and lt.notna().all():
+            out["atm_last_trade"] = float(lt.min().timestamp())
 
     puts, calls = e[e["type"] == "put"], e[e["type"] == "call"]
     if not puts.empty and not calls.empty:

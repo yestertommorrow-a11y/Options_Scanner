@@ -54,6 +54,8 @@
         if (fin(t) && t > now && (best == null || t < best)) best = t;
     const vu = d && d.summary ? d.summary.valid_until : null;       // the market read's own deadline
     if (fin(vu) && vu > now && (best == null || vu < best)) best = vu;
+    const sc = d ? d.session_close : null;                            // relabel tickets at the close
+    if (fin(sc) && sc > now && (best == null || sc < best)) best = sc;
     return best;
   }
   // Hours from the quote snapshot to the expiry-day closing price (row.exercise_ref): for American
@@ -126,6 +128,17 @@
 
   // VIX options price off the expiry's VIX future; spot_source "parity" means the quotes confirmed it.
   const fwdGap = row => row.forward_priced === true && row.spot_source !== "parity";
+  // The regular session has closed since these quotes were retrieved: the figures are a snapshot
+  // at the close, not a price you could enter at now (delayed quotes run 15 minutes past the close).
+  const afterClose = d => !!(d && fin(d.session_close) && nowMs(d) >= d.session_close);
+  // Why the model steps (odds, greeks, decay, model charts) can't be shown for a contract, or "":
+  // the same horizon and forward checks the ticket applies.
+  function modelGap(row, d) {
+    if (fwdGap(row)) return "VIX options are valued against the VIX future for the same expiry, and these quotes didn't confirm its level";
+    if (row.trade_end_known === false && row.dte <= 1) return "its settlement time isn't known (some index series settle at the next morning's open), so the time left can't be measured";
+    if (row.dte === 0 && hoursLeft(row, d) == null) return "it expires today and the server didn't say when it settles, so the time left can't be measured";
+    return "";
+  }
   const FRESH_MS = d => (d && fin(d.quote_max_age_ms) ? d.quote_max_age_ms : 15 * 60 * 1000);
 
   function ticketStatus(row, d) {
@@ -383,7 +396,8 @@
 
       const grid = el("div", "t-grid", card);
       const metric = (k, v, tone) => { const m = el("div", "t-m", grid); el("div", "t-k", m, k); el("div", "t-v" + (tone ? " " + tone : ""), m, v); };
-      metric(openAt(row, d) === false ? "Cost at last session's quote" : "Cost to enter (indicative)", usd(t.cost));
+      metric(openAt(row, d) === false ? "Cost at last session's quote"
+        : afterClose(d) ? `Snapshot at the ${etTime(d.session_close).replace(/^\w+, \w+ \d+, /, "")} close` : "Cost to enter (indicative)", usd(t.cost));
       metric("Most you can lose", usd(t.maxLoss), "neg");
       if (row.forward_priced === true)
         metric(fin(row.forward_level) ? `Move from the implied forward (${usd(row.forward_level, 2)})` : "Move to break even", t.move == null ? "n/a" : sgnPc(t.move));
@@ -575,5 +589,5 @@
     }
   }
 
-  window.ScanTickets = { render, nextCutoff, summaryForwardGap, now: nowMs, summaryCurrent, marketRead, ivrvClass, weather, presetText, sameSettings, appliedText, stepAnalogy, PRESETS, APPLIES, ticket, ticketStatus, chips, analogies };
+  window.ScanTickets = { render, nextCutoff, summaryForwardGap, modelGap, afterClose, now: nowMs, summaryCurrent, marketRead, ivrvClass, weather, presetText, sameSettings, appliedText, stepAnalogy, PRESETS, APPLIES, ticket, ticketStatus, chips, analogies };
 })();

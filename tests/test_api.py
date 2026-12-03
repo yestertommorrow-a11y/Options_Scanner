@@ -137,6 +137,12 @@ def run():
         check(not main.deliverable_ok("AAPL", "AAPL1261218C00200000") and not main.deliverable_ok("SPY", None)
               and not main.deliverable_ok("AAPL", "MSFT261218C00200000"), "adjusted, missing or foreign roots rejected")
         check(isinstance(b.get("market_open"), bool) and b.get("quote_max_age_ms") == 15 * 60 * 1000, "snapshot metadata sent")
+        # REVIEW 21: the regular session's close on the retrieval day
+        t_wed = pd.Timestamp("2026-12-02 15:00", tz="America/New_York").timestamp()
+        t_sat = pd.Timestamp("2026-12-05 11:00", tz="America/New_York").timestamp()
+        t_bf = pd.Timestamp("2026-11-27 11:00", tz="America/New_York").timestamp()
+        check(main._session_close_ms(t_wed) == ny("2026-12-02 16:00") and main._session_close_ms(t_sat) is None
+              and main._session_close_ms(t_bf) == ny("2026-11-27 13:00"), "session close for the retrieval day")
         import market_calendar as mc
         check(mc.market_open_at(pd.Timestamp("2026-12-02 10:00", tz="America/New_York"))
               and not mc.market_open_at(pd.Timestamp("2026-12-02 20:00", tz="America/New_York"))

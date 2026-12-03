@@ -20,7 +20,7 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
 
-from market_calendar import (LATE_CLOSE, equity_option_cutoff, last_trading_day, market_open_at, session_quotes_at,
+from market_calendar import (LATE_CLOSE, equity_option_cutoff, is_trading_day, last_trading_day, market_open_at, session_quotes_at,
                              previous_session, session_close)
 from scanner_core import (BUCKETS, DIVIDEND_YIELD, MAX_DTE, MODES, RISK_FREE_RATE, TICKER_RE,  # noqa: F401
                           FORWARD_PRICED, INDEX_ROOTS, ScanConfig, contract_terms, deliverable_ok, fetch_chain, one_series_per_expiry,  # noqa: F401
@@ -167,6 +167,11 @@ def _evidenced(got, last) -> bool:
                 and t_last.hour * 60 + t_last.minute >= 9 * 60 + 30)
 
 
+def _session_close_ms(ts):
+    day = pd.Timestamp(ts, unit="s", tz="UTC").tz_convert("America/New_York").tz_localize(None).normalize()
+    return _ms(session_close(day)) if is_trading_day(day) else None
+
+
 def _last_trades(chain) -> dict:
     """Latest trade time (epoch s) per (expiry, settlement series), from Yahoo's lastTradeDate."""
     if chain.empty or "lastTradeDate" not in chain:
@@ -269,6 +274,9 @@ def scan(
         # Yahoo gives no quote timestamp: these are delayed snapshots, shown as indicative and
         # withdrawn after QUOTE_MAX_AGE_MS. market_open says whether the session was open at the fetch.
         "market_open": session_quotes_at(pd.Timestamp(fetched_at, unit="s", tz="UTC")),
+        # Close of the regular session on the retrieval day (None when the exchange was shut):
+        # after it, quotes are a snapshot at the close, not a price you could enter at now.
+        "session_close": _session_close_ms(fetched_at),
         "quote_max_age_ms": QUOTE_MAX_AGE_MS,
         "r": RISK_FREE_RATE,
         "q": DIVIDEND_YIELD,

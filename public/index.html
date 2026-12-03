@@ -299,8 +299,8 @@
     that strike: it means "rich or cheap versus the options around it", not risk-free profit.</p>
 </main>
 <!-- Version tags: a new page must never run with cached older scripts (their safety gates differ). -->
-<script src="charts.js?v=20"></script>
-<script src="tickets.js?v=20"></script>
+<script src="charts.js?v=21"></script>
+<script src="tickets.js?v=21"></script>
 <script>
 // ---------- static text ----------
 const MODES = [
@@ -748,11 +748,15 @@ function showWorking(r) {
 
   // VIX options price off the expiry's VIX future. Without a parity-confirmed level for this expiry
   // the model steps (and the decay chart) would rest on spot VIX, so only the quote steps are shown.
-  if (r.forward_priced === true && r.spot_source !== "parity") {
-    add("3. Model steps withheld", "Underlying used for pricing: the expiry's VIX future (not quoted here)\nSpot VIX is not a substitute: the future can sit far from it.",
-      "VIX options are valued against the VIX future for the same expiry. These quotes didn't confirm that level, so implied volatility, greeks, theoretical value, odds and decay aren't worked out here. At expiry the payoff is still max(settlement − strike, 0) for a call, max(strike − settlement, 0) for a put, × 100.");
+  // Same checks as the ticket: when it withholds odds and decay (unverified VIX forward, unknown
+  // settlement time), the worked example shows only the quote steps and the payoff, no model steps
+  // or model charts.
+  const gap = ScanTickets.modelGap(r, data);
+  if (gap) {
+    add("3. Model steps withheld", `Why: ${gap}.`,
+      `Implied volatility, delta, theta, theoretical value, odds and decay all need that, so they aren't worked out here. At expiry the payoff is still ${r.type === "call" ? `max(settlement − ${f(K)}, 0)` : `max(${f(K)} − settlement, 0)`} × 100 per contract.`);
     $("workTitle").textContent = `How the numbers were worked out: ${data.ticker} ${r.expiry} $${f(K)} ${r.type}` + (r.contractSymbol ? ` (${contractLabel(r)})` : "");
-    $("workHint").textContent = "Quote figures only: the model steps need the matching VIX future's level, which these quotes didn't confirm.";
+    $("workHint").textContent = `Quote figures only: ${gap}.`;
     $("steps").innerHTML = steps.map(([t, c, p]) => `<div class="step"><h3>${esc(t)}</h3><div class="calc">${esc(c)}</div><p>${esc(p)}</p></div>`).join("");
     ScanCharts.release($("contractCharts")); $("contractCharts").textContent = "";
     $("workBox").hidden = false;
