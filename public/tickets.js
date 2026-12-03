@@ -143,6 +143,9 @@
       return { ok: false, reason: "The server didn't say when these quotes were taken, so they can't be shown as a cost to enter." };
     if (!fin(row.trade_end) && !(row.trade_end_known === false && fin(row.trade_end_earliest)))
       return { ok: false, reason: "The server didn't say when this contract stops trading, so it isn't shown as tradable." };
+    if (row.session_evidenced !== true)
+      return { ok: false, reason: `Unverified quote: Yahoo gives no quote time, and no trade in this expiry in the 30 minutes before retrieval confirms it is from the current session` +
+        (fin(row.series_last_trade) ? ` (last trade ${etTime(row.series_last_trade)})` : "") + ", so it isn't shown as a cost to enter." };
     if (nowMs(d) >= at + FRESH_MS(d))          // same predicate as the scheduler: reached at >=
       return { ok: false, reason: `These quotes were fetched ${Math.round((nowMs(d) - at) / 60000)} minutes ago, so they are too old to show as a cost to enter. Press Fetch & Scan for current prices.` };
     if (fin(row.trade_end_earliest) && nowMs(d) >= row.trade_end_earliest)
@@ -256,7 +259,9 @@
       : "the model values it at or below exercise value";
     return {
       S, K, isCall, mid, T, days: Math.max(row.dte, 0), hoursLeft: hl, byExpiry: atExpiry, meltWhy,
-      cost: mid * 100, maxLoss: mid * 100, be, move: fwdUnverified ? null : be / S - 1,
+      // VIX: the move is measured from the expiry's (undiscounted) forward, not the discounted level
+      cost: mid * 100, maxLoss: mid * 100, be,
+      move: fwdUnverified ? null : row.forward_priced === true ? (fin(row.forward_level) && row.forward_level > 0 ? be / row.forward_level - 1 : null) : be / S - 1,
       pProfit: oddsWhy ? null : isCall ? pUp : (be > 0 ? 1 - pUp : 0), oddsWhy,
       theta: dayChange,                     // $ per contract over the next day, <= 0, |.| <= time value; null = unknown
       thetaPct: dayChange == null ? null : dayChange / (mid * 100),    // share of the quoted premium

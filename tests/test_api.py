@@ -198,6 +198,15 @@ def run():
         check(w["asof"] == int(t0 * 1000) and w["valid_until"] == ny("2026-12-04 16:00"), f"summary window ends at the cutoff: {w}")
         w2 = main._summary_window("AAPL", {"expiry": "2026-12-11", "fetched_at": t0}, t0 + 60)
         check(w2["valid_until"] == int(t0 * 1000) + 15 * 60000, "otherwise 15 minutes after retrieval")
+        # REVIEW 19: last trade per (expiry, series) and the undiscounted VIX forward
+        lt_chain = sc.prepare_by_series(pd.DataFrame(
+            [dict(fair_row(k, "call", dte=7), contractSymbol=f"{root}{(TODAY + pd.Timedelta(days=7)).strftime('%y%m%d')}C{k * 1000:08d}",
+                  lastTradeDate=pd.Timestamp(ts, tz="UTC"))
+             for root, ts in (("SPX", "2026-12-04 15:00"), ("SPXW", "2026-12-04 20:40")) for k in range(98, 102)]), 100.0, TODAY)
+        lts = main._last_trades(lt_chain)
+        e7 = (TODAY + pd.Timedelta(days=7)).strftime("%Y-%m-%d")
+        check(lts[(e7, "SPXW")] == pd.Timestamp("2026-12-04 20:40", tz="UTC").timestamp()
+              and lts[(e7, "SPX")] == pd.Timestamp("2026-12-04 15:00", tz="UTC").timestamp(), f"last trade per series {lts}")
         # REVIEW 18: a near-the-money trade in the same session, at most 30 min before retrieval
         ev = lambda last: main._summary_window("AAPL", {"fetched_at": t0, "atm_last_trade": last}, t0)["quotes_evidenced"]
         check(ev(t0 - 10 * 60) is True and ev(t0 - 45 * 60) is False and ev(t0 - 24 * 3600) is False and ev(t0 + 60) is False

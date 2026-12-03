@@ -299,8 +299,8 @@
     that strike: it means "rich or cheap versus the options around it", not risk-free profit.</p>
 </main>
 <!-- Version tags: a new page must never run with cached older scripts (their safety gates differ). -->
-<script src="charts.js?v=18"></script>
-<script src="tickets.js?v=18"></script>
+<script src="charts.js?v=19"></script>
+<script src="tickets.js?v=19"></script>
 <script>
 // ---------- static text ----------
 const MODES = [
@@ -933,6 +933,9 @@ form.addEventListener("submit", async e => {
     data = d; rows = d.rows; sortKey = null; selected = null; ticketLimit = 6;
     showPreset();  // compare the form with the settings this response was scanned with
     for (const r of rows) r.contract_label = contractLabel(r);
+    // Arm the deadline timer BEFORE anything is drawn: a deadline that passes during the first
+    // render is then already pending, and the next redraw (or the timer) consumes it.
+    pendingDeadline = null; scheduleDeadlines();
     renderSummary(d.ticker, d.summary);
     const stale = d.contracts && d.two_sided / d.contracts < 0.5;
     const sq = d.summary.spot_quoted, si = d.summary.spot;

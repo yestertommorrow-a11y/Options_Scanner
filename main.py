@@ -152,13 +152,34 @@ def _summary_window(ticker: str, summary: dict, fetched_at: float) -> dict:
     last = s.pop("atm_last_trade", None)
     if isinstance(last, (int, float)) and math.isfinite(last):
         s["atm_last_trade"] = int(last * 1000)
-        t_got = pd.Timestamp(got, unit="s", tz="UTC").tz_convert("America/New_York")
-        t_last = pd.Timestamp(last, unit="s", tz="UTC").tz_convert("America/New_York")
-        s["quotes_evidenced"] = bool(t_last.normalize() == t_got.normalize() and 0 <= got - last <= QUOTE_EVIDENCE_S
-                                     and t_last.hour * 60 + t_last.minute >= 9 * 60 + 30)
-    else:
-        s["quotes_evidenced"] = False
+    s["quotes_evidenced"] = _evidenced(got, last)
     return s
+
+
+def _evidenced(got, last) -> bool:
+    """A trade at `last` (epoch s) is evidence that quotes retrieved at `got` are current: same New
+    York session day, after the open, and at most QUOTE_EVIDENCE_S before the retrieval."""
+    if not (isinstance(last, (int, float)) and math.isfinite(last) and isinstance(got, (int, float))):
+        return False
+    t_got = pd.Timestamp(got, unit="s", tz="UTC").tz_convert("America/New_York")
+    t_last = pd.Timestamp(last, unit="s", tz="UTC").tz_convert("America/New_York")
+    return bool(t_last.normalize() == t_got.normalize() and 0 <= got - last <= QUOTE_EVIDENCE_S
+                and t_last.hour * 60 + t_last.minute >= 9 * 60 + 30)
+
+
+def _last_trades(chain) -> dict:
+    """Latest trade time (epoch s) per (expiry, settlement series), from Yahoo's lastTradeDate."""
+    if chain.empty or "lastTradeDate" not in chain:
+        return {}
+    lt = pd.to_datetime(chain["lastTradeDate"], utc=True, errors="coerce")
+    exp = chain["expiry"].dt.strftime("%Y-%m-%d")
+    series = chain["series"].fillna("") if "series" in chain else pd.Series("", index=chain.index)
+    out = {}
+    for key, g in lt.groupby([exp, series]):
+        g = g.dropna()
+        if len(g):
+            out[key] = float(g.max().timestamp())
+    return out
 
 
 @app.get("/api/meta")
@@ -203,6 +224,7 @@ def scan(
 
     chart_rows, expiries = _chart_chain(chain)
     rows, open_at = [], {}
+    last_by_series = _last_trades(chain)
     for rec in result.reindex(columns=COLUMNS).to_dict("records"):
         rec["expiry"] = rec["expiry"].strftime("%Y-%m-%d") if rec["expiry"] is not None else None
         if rec["expiry"]:
@@ -216,6 +238,16 @@ def scan(
         if got not in open_at:
             open_at[got] = session_quotes_at(pd.Timestamp(got, unit="s", tz="UTC"))
         rec["market_open"] = open_at[got]
+        # Evidence these quotes are from the current session: a trade in the same expiry and
+        # series shortly before retrieval (Yahoo sends no quote time). Without it a ticket shows
+        # the figures as unverified, never as a cost to enter.
+        last = last_by_series.get((rec["expiry"], rec.get("series") or ""))
+        rec["series_last_trade"] = int(last * 1000) if last is not None else None
+        rec["session_evidenced"] = _evidenced(got, last)
+        # VIX: the undiscounted forward implied by parity (spot_used is discounted by e^(-rT))
+        if rec.get("forward_priced") and rec.get("spot_source") == "parity" and isinstance(rec.get("spot_used"), (int, float)):
+            T = max(rec["dte"], 0.5) / 365.0
+            rec["forward_level"] = rec["spot_used"] * math.exp((RISK_FREE_RATE - DIVIDEND_YIELD) * T)
         rows.append({k: _clean(v) for k, v in rec.items()})
 
     return {

@@ -40,7 +40,7 @@ const W = (s, analogyOn) => T.weather({ valid_until: NOW + H, market_open: true,
 const dataNow = { ...data, asof: NOW, clock: () => NOW };   // clock pinned: real time is past these cutoffs
 const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, dte: 30, spot_used: 100, spot_source: "parity",
   bid: 1.95, ask: 2.05, last: 2, quote: "live", iv_source: "mid", spread_pct: 5, signal: "UOA 2.0x", bucket: "Sensible",
-  delta: 0.3, edge_pct: null, theo: null, deliverable_ok: true, trade_end_known: true, exercise_style: "american" }, o,
+  delta: 0.3, edge_pct: null, theo: null, deliverable_ok: true, trade_end_known: true, exercise_style: "american", session_evidenced: true }, o,
   // default cutoff: dte days ahead (half a day for 0DTE), matching the model's T = max(dte, 0.5) / 365
   "trade_end" in o || "trade_end_earliest" in o ? {} : { trade_end: NOW + Math.max(o.dte ?? 30, 0.5) * 24 * H });
 
@@ -559,7 +559,7 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   const tv = T.ticket(vix, dv);
   check(tv && tv.pProfit === null && tv.theta === null && tv.move === null && /VIX future/.test(tv.oddsWhy) && /VIX future/.test(tv.meltWhy),
         `VIX without a confirmed forward: ${JSON.stringify(tv && { p: tv.pProfit, th: tv.theta, mv: tv.move })}`);
-  const tp = T.ticket({ ...vix, spot_source: "parity" }, dv);
+  const tp = T.ticket({ ...vix, spot_source: "parity", forward_level: 17 * Math.exp(0.045 * 30 / 365) }, dv);
   check(tp && tp.pProfit != null && tp.move != null, "VIX with a parity-confirmed level: figures shown");
   check(!/NaN|null|undefined/.test(T.analogies({ ...vix, bucket: "Sensible" }, tv, dv).join(" ")), "no broken text in VIX analogies");
 }
@@ -737,6 +737,47 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
         `deadline crossed mid-redraw is still armed (pending ${ctx.pendingDeadline - NOW}, timer ${timers[0] && timers[0].ms} ms)`);
   timers[0].fn();
   check(calls.summary === 1, "and its refresh runs");
+}
+
+// 43. REVIEW 19
+{
+  // (1) tickets need current-session trade evidence for their expiry and series
+  const old = row({ session_evidenced: false, series_last_trade: NOW - 20 * H });
+  const st = T.ticketStatus(old, data);
+  check(!st.ok && /Unverified quote/.test(st.reason) && /last trade/.test(st.reason) && T.ticket(old, data) === null,
+        `old snapshot fetched fresh: ${st.reason}`);
+  check(/Unverified quote/.test(T.ticketStatus(row({ session_evidenced: undefined }), data).reason), "no evidence flag (older server): unverified");
+  check(T.ticketStatus(row({}), data).ok, "evidenced quote: ticket shown");
+
+  // (2) the scheduler is armed before the first render; a deadline crossed during it is consumed
+  const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
+  const h = html.indexOf("pendingDeadline = null; scheduleDeadlines();");
+  check(h > 0 && h < html.indexOf("renderSummary(d.ticker, d.summary);", h), "scheduleDeadlines runs before the first renderSummary");
+  const grab = name => (html.match(new RegExp(`function ${name}\\(\\) \\{[\\s\\S]*?\\n\\}`)) || [""])[0];
+  const src = ["scheduleDeadlines", "renderTickets", "refreshTimed"].map(grab).join("\n");
+  const D = NOW + 15 * 60000;
+  let clock = D - 1;
+  const timers = [], calls = { summary: 0 };
+  const ctx = {
+    ScanTickets: { now: () => clock, nextCutoff: (rs, d, at) => T.nextCutoff(rs, { ...d, clock: () => clock }, at), render: () => 1 },
+    $: () => ({ hidden: false, textContent: "" }), setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout: () => {},
+    renderSummary: () => { calls.summary++; }, showWorking: () => {}, pickRow: () => {},
+    data: { ...data, asof: NOW, summary: { valid_until: D } }, rows: [], selected: null, ticketLimit: 6, cutoffTimer: null, pendingDeadline: null, Math,
+  };
+  // first response, zero matching rows: arm, then the deadline passes during the first render
+  vm.runInNewContext(src + "\npendingDeadline = null; scheduleDeadlines();", ctx);
+  check(ctx.pendingDeadline === D && timers.length === 1, "armed for the market read's deadline before rendering");
+  clock = D + 1;
+  vm.runInNewContext("renderTickets();", ctx);
+  check(calls.summary === 1, "a deadline crossed during the first render is refreshed (zero rows)");
+
+  // (3) VIX break-even move from the undiscounted forward (Codex: future 20, 6 months, break-even 20.25 -> +1.25%)
+  const T6 = 182 / 365, fwd = 20, disc = fwd * Math.exp(-0.045 * T6);
+  const v = row({ strike: 20, mid: 0.25, bid: 0.2, ask: 0.3, dte: 182, iv: 0.9, spot_used: disc, spot_source: "parity",
+    forward_priced: true, forward_level: fwd, exercise_style: "european", trade_end: NOW + 182 * 24 * H });
+  const tv = T.ticket(v, { ...data, summary: { spot: disc } });
+  check(tv && near(tv.move, 20.25 / 20 - 1, 1e-9), `VIX move from the forward: ${tv && tv.move}`);
+  check(T.ticket({ ...v, forward_level: undefined }, { ...data, summary: { spot: disc } }).move === null, "no forward level sent: no move");
 }
 
 if (fails.length) {
