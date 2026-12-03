@@ -143,7 +143,7 @@
       return { ok: false, reason: "The server didn't say when these quotes were taken, so they can't be shown as a cost to enter." };
     if (!fin(row.trade_end) && !(row.trade_end_known === false && fin(row.trade_end_earliest)))
       return { ok: false, reason: "The server didn't say when this contract stops trading, so it isn't shown as tradable." };
-    if (nowMs(d) - at > FRESH_MS(d))
+    if (nowMs(d) >= at + FRESH_MS(d))          // same predicate as the scheduler: reached at >=
       return { ok: false, reason: `These quotes were fetched ${Math.round((nowMs(d) - at) / 60000)} minutes ago, so they are too old to show as a cost to enter. Press Fetch & Scan for current prices.` };
     if (fin(row.trade_end_earliest) && nowMs(d) >= row.trade_end_earliest)
       return { ok: false, reason: row.trade_end_known === false
@@ -232,8 +232,13 @@
     // priced BELOW its payoff (its floor is discounted), so the change can be a gain.
     const payoff = Math.max(isCall ? S - K : K - S, 0);
     const meltShare = fwdUnverified && tv > 0.005 ? null : meltShareRaw;
+    // A European option's price can RISE as time passes at an unchanged price (deep puts: the
+    // discounted payoff grows). That daily gain is kept, scaled to the quoted price, not clamped to 0.
+    const euroGain = !american && meltShare != null && !atExpiry && !pastRef && vNow > 1e-9 && vTomorrow > vNow
+      ? (vTomorrow - vNow) / vNow * mid * 100 : null;
     const dayChange = meltShare == null ? null
       : atExpiry && !pastRef ? (payoff - mid) * 100
+      : euroGain != null ? euroGain
       : -meltShare * tv * 100;
     // Odds need the price-movement horizon to expiry. After the closing exercise reference the price
     // that decides the payoff is (by default) already in, and an index series with a day or less and
@@ -389,7 +394,8 @@
       el("span", "", top, t.byExpiry ? "Melt by the expiry close (time decay)" : "Daily melt (time decay)");
       el("span", "", top, t.tv < 0.5 ? "no time value left to melt"
         : t.theta == null ? `can't be estimated: ${t.meltWhy}`
-        : t.theta > 0.5 ? `gains ${usd(t.theta)} by the expiry close at an unchanged price (the cash payoff is above the price)`
+        : t.theta > 0.5 ? (t.byExpiry ? `gains ${usd(t.theta)} by the expiry close at an unchanged price (the cash payoff is above the price)`
+          : `gains about ${usd(t.theta)} a day at an unchanged price (a European option's discounted payoff rises as time passes)`)
         : t.theta < -0.5 ? `${meltWords(t)} · ${pc(-t.thetaPct, 0)} of price` : "under $1 a day");
       const bar = el("div", "t-bar", melt);
       const fill = el("div", "t-fill" + (row.bucket === "Lotto" ? " hot" : ""), bar);
@@ -424,6 +430,8 @@
   function marketRead(s, d) {
     const cur = summaryCurrent(s, d);
     if (!cur.ok) return cur;
+    if (s.forward_priced === true)
+      return { ok: false, why: "these options price off VIX futures, while the realised volatility is spot VIX's, so the two aren't comparable" };
     if (s.atm_iv_verified !== true)
       return { ok: false, why: s.spot_source === "quote"
         ? "the ATM IV was solved against a stock price the option quotes didn't confirm"
@@ -446,6 +454,8 @@
     const cur = summaryCurrent(s, d);
     if (!cur.ok) return { tone: "neutral",
       text: `No market read: ${cur.why}. Press Fetch & Scan for a current one.` };
+    if (s.forward_priced === true) return { tone: "neutral",   // same rule as marketRead (card and chart)
+      text: `No market read: ${marketRead(s, d).why}.` };
     // No cheap/expensive read unless the ATM IV came from live quotes (older servers send no flag).
     if (s.atm_iv_verified !== true && s.spot_source === "quote") return {
       tone: "neutral",
@@ -529,7 +539,9 @@
       case 3: return `Analogy: time value is an ice cube. Intrinsic value is the part that doesn't melt; the ${usd(t.tv)} of time value melts to zero by expiry.`;
       case 7: return `Analogy: delta is how tightly you're roped to the stock. At ${Math.abs(row.delta).toFixed(2)} you move about ${Math.round(Math.abs(row.delta) * 100)} cents for every $1 it moves.`;
       case 8: return t.tv < 0.5 ? "Analogy: there is almost no ice left to melt: the price is nearly all intrinsic value."
-        : t.theta != null && t.theta > 0.5 ? `Analogy: negative rent. At an unchanged price the cash payoff is above today's price, so holding to the close gains about ${usd(t.theta)} per contract.`
+        : t.theta != null && t.theta > 0.5 ? (t.byExpiry
+          ? `Analogy: negative rent. At an unchanged price the cash payoff is above today's price, so holding to the close gains about ${usd(t.theta)} per contract.`
+          : `Analogy: negative rent. This European option can't be exercised early, and at an unchanged price its value creeps up toward the payoff: about ${usd(t.theta)} per contract a day.`)
         : t.theta == null ? `Analogy: rent on a bet, but the meter can't be read here: ${t.meltWhy}, so there's no saying how fast the ${usd(t.tv)} of time value melts.`
         : `Analogy: rent on a bet. Holding it one more day costs about ${usd(-t.theta)} per contract of the ${usd(t.tv)} time value you paid, if nothing else changes` +
           (t.byExpiry ? " (the expiry-day close sets the default exercise decision within a day, so that's all of it unless the stock moves after hours)." : ".");

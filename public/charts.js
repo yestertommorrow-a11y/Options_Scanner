@@ -96,6 +96,10 @@
     const b = host.querySelector(".maxbtn"); if (b) b.focus();
   }
   document.addEventListener("keydown", e => { if (e.key === "Escape") closeMax(); });
+  // Before a chart area is cleared or redrawn (a deadline refresh, a new worked example), close any
+  // expanded chart inside it: its backdrop and scroll lock live on <body> and would otherwise
+  // survive the chart and block the page.
+  function release(root) { if (maxed && root && (root === maxed || root.contains(maxed))) closeMax(); }
   const chartHeight = (host, h) => host.classList.contains("max") ? Math.max(300, Math.min(window.innerHeight - 260, 640)) : (h || 230);
 
   // Card skeleton: title + expand button, plot area, legend, caption.
@@ -332,6 +336,7 @@
   // Market-level charts
   // =====================================================================
   function market(root, d) {
+    release(root);
     root.textContent = "";
     const s = d.summary, S = s.spot, r = d.r, q = d.q, cfg = d.config;
     if (s.atm_iv == null || !d.chain.length) return;
@@ -474,6 +479,7 @@
   // Concept charts for one contract
   // =====================================================================
   function contract(root, d, row) {
+    release(root);
     root.textContent = "";
     const S = row.spot_used ?? d.summary.spot, r = d.r, q = d.q, K = row.strike, isCall = row.type === "call";
     const iv = row.iv, mid = row.mid, T = Math.max(row.dte, 0.5) / 365;
@@ -600,5 +606,5 @@
     }
   }
 
-  window.ScanCharts = { market, contract };
+  window.ScanCharts = { market, contract, release };
 })();

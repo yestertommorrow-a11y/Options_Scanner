@@ -23,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from market_calendar import (LATE_CLOSE, equity_option_cutoff, last_trading_day, market_open_at, session_quotes_at,
                              previous_session, session_close)
 from scanner_core import (BUCKETS, DIVIDEND_YIELD, MAX_DTE, MODES, RISK_FREE_RATE, TICKER_RE,  # noqa: F401
-                          INDEX_ROOTS, ScanConfig, contract_terms, deliverable_ok, fetch_chain, one_series_per_expiry,  # noqa: F401
+                          FORWARD_PRICED, INDEX_ROOTS, ScanConfig, contract_terms, deliverable_ok, fetch_chain, one_series_per_expiry,  # noqa: F401
                           series_root,
                            format_summary, normalize_ticker, run_scans,
                           validate_settings)
@@ -139,6 +139,8 @@ def _summary_window(ticker: str, summary: dict, fetched_at: float) -> dict:
         if cut:
             until = min(until, cut)
     s["valid_until"] = until
+    # VIX options price off VIX futures; the realised volatility comes from spot VIX history
+    s["forward_priced"] = ticker.lstrip("^").upper() in FORWARD_PRICED
     # Was the session open when the summary's quotes were retrieved? A closed-session snapshot
     # (evening, weekend, holiday) is the last session's market, not today's.
     # False until 15 minutes after the open: Yahoo's delayed quotes may still be the prior session's.

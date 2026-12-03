@@ -660,6 +660,46 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   check(tp && tp.tv != null && tp.pProfit != null, "confirmed level: full figures");
 }
 
+// 41. REVIEW 17
+{
+  // (1) expanded charts are released before a chart area is cleared or redrawn
+  const charts = fs.readFileSync(path.join(root, "public", "charts.js"), "utf8");
+  check(/function release\(root\)/.test(charts) && /function market\(root, d\) \{\s*release\(root\);/.test(charts)
+        && /function contract\(root, d, row\) \{\s*release\(root\);/.test(charts) && /ScanCharts = \{ market, contract, release \}/.test(charts),
+        "market() and contract() close an expanded chart before replacing it");
+  const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
+  check(!/[^;] \$\("(contract|market)Charts"\)\.textContent = ""/.test(html.replace(/ScanCharts\.release\(\$\("(contract|market)Charts"\)\); \$\("(contract|market)Charts"\)\.textContent = ""/g, "")),
+        "every direct clear of a chart area releases it first");
+
+  // (2) one deadline predicate: at exactly asof + max age the ticket is withdrawn AND not rescheduled
+  const at = { ...data, asof: NOW, clock: () => NOW + 15 * 60000 };
+  const r = row({ asof: NOW, trade_end: NOW + 600 * H });
+  check(!T.ticketStatus(r, at).ok && /too old/.test(T.ticketStatus(r, at).reason), "withdrawn at exactly the freshness deadline");
+  check(T.ticketStatus(r, { ...at, clock: () => NOW + 15 * 60000 - 1 }).ok, "still shown 1 ms before it");
+  check(T.nextCutoff([r], at) === NOW + 600 * H, "at the deadline, only later deadlines are scheduled (no stranded figures)");
+
+  // (3) VIX: no IV/RV verdict (futures-priced options vs spot VIX realised volatility)
+  const vs = { atm_iv: 0.8, rv20: 1.2, iv_rv: 0.67, atm_iv_verified: true, asof: NOW, valid_until: NOW + 15 * 60000, market_open: true, forward_priced: true };
+  const rd = T.marketRead(vs, data);
+  check(!rd.ok && /VIX futures/.test(rd.why) && /aren't comparable/.test(T.weather(vs, true, data).text), `VIX market read withheld: ${rd.why}`);
+  check(T.marketRead({ ...vs, forward_priced: false }, data).ok, "other underlyings unaffected");
+
+  // (4) European daily change keeps its sign before the last day (Codex: ~+$35/contract)
+  const d6k = { ...data, r: 0.045, q: 0, summary: { spot: 6000 } };
+  const Ty = 30 / 365, model = bsRef(6000, 6600, Ty, 0.045, 0, 0.18, false);
+  const eu = row({ type: "put", strike: 6600, spot_used: 6000, mid: model, bid: model - 0.5, ask: model + 0.5, dte: 30, iv: 0.18,
+    iv_source: "pair", delta: -0.95, exercise_style: "european", trade_end: NOW + 30 * 24 * H });
+  const t = T.ticket(eu, d6k);
+  const gain = (bsRef(6000, 6600, Ty - 1 / 365, 0.045, 0, 0.18, false) - model) * 100;
+  check(t && !t.byExpiry && t.theta > 20 && Math.abs(t.theta - gain) < 1, `European daily gain ${t && t.theta} vs model ${gain.toFixed(1)}`);
+  check(/negative rent/.test(T.stepAnalogy(8, eu, d6k)) && /a day/.test(T.stepAnalogy(8, eu, d6k)) && !/to the close/.test(T.stepAnalogy(8, eu, d6k)),
+        "daily gain wording (not the expiry-close wording)");
+  const src = fs.readFileSync(path.join(root, "public", "tickets.js"), "utf8");
+  check(/gains about \$\{usd\(t\.theta\)\} a day at an unchanged price/.test(src), "card shows a daily gain separately from an expiry-close gain");
+  const am = T.ticket({ ...eu, exercise_style: "american", mid: 601, bid: 600.5, ask: 601.5 }, d6k);
+  check(am && am.theta <= 0, "American options never show a daily gain");
+}
+
 if (fails.length) {
   console.log(`${fails.length} FAILED`);
   fails.forEach(f => console.log(" -", f));

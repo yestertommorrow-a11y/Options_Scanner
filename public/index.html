@@ -299,8 +299,8 @@
     that strike: it means "rich or cheap versus the options around it", not risk-free profit.</p>
 </main>
 <!-- Version tags: a new page must never run with cached older scripts (their safety gates differ). -->
-<script src="charts.js?v=16"></script>
-<script src="tickets.js?v=16"></script>
+<script src="charts.js?v=17"></script>
+<script src="tickets.js?v=17"></script>
 <script>
 // ---------- static text ----------
 const MODES = [
@@ -699,7 +699,7 @@ function renderSummary(t, s) {
       if (keep) [...$("marketCharts").querySelectorAll("select")].forEach((x, i) => {
         if (keep[i] != null && x.value !== keep[i]) { x.value = keep[i]; x.dispatchEvent(new Event("change")); }
       });
-    } catch (err) { console.error(err); $("marketCharts").textContent = ""; }
+    } catch (err) { console.error(err); ScanCharts.release($("marketCharts")); $("marketCharts").textContent = ""; }
   }
 }
 
@@ -712,7 +712,7 @@ function showWorking(r) {
     $("workHint").textContent = r.deliverable_ok === false
       ? "This looks like an adjusted or non-standard contract: it may not deliver 100 shares, so the usual payoff, break-even and model formulas don't apply to it."
       : "The server didn't confirm this is a standard 100-share contract, so the usual payoff, break-even and model formulas aren't shown for it.";
-    $("contractCharts").textContent = "";
+    ScanCharts.release($("contractCharts")); $("contractCharts").textContent = "";
     $("steps").innerHTML = "";
     $("workBox").hidden = false;
     return;
@@ -747,7 +747,7 @@ function showWorking(r) {
     $("workTitle").textContent = `How the numbers were worked out: ${data.ticker} ${r.expiry} $${f(K)} ${r.type}` + (r.contractSymbol ? ` (${contractLabel(r)})` : "");
     $("workHint").textContent = "Quote figures only: the model steps need the matching VIX future's level, which these quotes didn't confirm.";
     $("steps").innerHTML = steps.map(([t, c, p]) => `<div class="step"><h3>${esc(t)}</h3><div class="calc">${esc(c)}</div><p>${esc(p)}</p></div>`).join("");
-    $("contractCharts").textContent = "";
+    ScanCharts.release($("contractCharts")); $("contractCharts").textContent = "";
     $("workBox").hidden = false;
     return;
   }
@@ -873,7 +873,7 @@ function showWorking(r) {
     const a = analogyOn ? ScanTickets.stepAnalogy(parseInt(t, 10), r, data) : "";
     return `<div class="step"><h3>${esc(t)}</h3><div class="calc">${esc(c)}</div><p>${esc(p)}</p>${a ? `<p class="analogy">${esc(a)}</p>` : ""}</div>`;
   }).join("");
-  try { ScanCharts.contract($("contractCharts"), data, r); } catch (err) { console.error(err); $("contractCharts").textContent = ""; }
+  try { ScanCharts.contract($("contractCharts"), data, r); } catch (err) { console.error(err); ScanCharts.release($("contractCharts")); $("contractCharts").textContent = ""; }
 }
 
 // Turn the API's validation errors into "Min Volume: ..." messages.
@@ -894,8 +894,8 @@ function clearResults() {
   $("weather").hidden = true;
   $("body").innerHTML = "";
   $("cards").innerHTML = "";
-  $("marketCharts").textContent = "";
-  $("contractCharts").textContent = "";
+  ScanCharts.release($("marketCharts")); $("marketCharts").textContent = "";
+  ScanCharts.release($("contractCharts")); $("contractCharts").textContent = "";
   $("steps").innerHTML = "";
   $("sumBox").hidden = true;
   $("sumTicker").textContent = "";
@@ -955,7 +955,7 @@ form.addEventListener("submit", async e => {
     $("workTitle").textContent = "How the numbers were worked out";
     $("workHint").textContent = rows.length ? "Click any row in the results table to see its working here." : "No contracts matched. Try loosening the filters.";
     $("steps").innerHTML = "";
-    $("contractCharts").textContent = "";
+    ScanCharts.release($("contractCharts")); $("contractCharts").textContent = "";
     render();
     $("export").disabled = !rows.length;
     const sm = d.summary, partial = sm.expiries_in_window > sm.expiries_scanned;
