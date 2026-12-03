@@ -36,7 +36,7 @@ const H = 3.6e6;                                      // one hour in ms
 const data = { ticker: "TEST", r: 0.045, q: 0.0, summary: { spot: 100 }, asof: NOW, clock: () => NOW };
 const timed = (hours, known = true) => ({ trade_end: NOW + hours * H, trade_end_known: known });
 // market weather with a current validity window (the API's valid_until), on the pinned clock
-const W = (s, analogyOn) => T.weather({ valid_until: NOW + H, market_open: true, ...s }, analogyOn, data);
+const W = (s, analogyOn) => T.weather({ valid_until: NOW + H, market_open: true, quotes_evidenced: true, ...s }, analogyOn, data);
 const dataNow = { ...data, asof: NOW, clock: () => NOW };   // clock pinned: real time is past these cutoffs
 const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, dte: 30, spot_used: 100, spot_source: "parity",
   bid: 1.95, ask: 2.05, last: 2, quote: "live", iv_source: "mid", spread_pct: 5, signal: "UOA 2.0x", bucket: "Sensible",
@@ -290,7 +290,7 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   clockNow = NOW + H;
   check(!T.ticketStatus(atClose, openPage).ok && T.nextCutoff([atClose], openPage) === null, "page left open across the cutoff: figures withdrawn");
   const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
-  check(/nextCutoff\(rows, data\)[\s\S]{0,300}setTimeout\(refreshTimed, [^;]*ScanTickets\.now\(data\)/.test(html),
+  check(/const now = ScanTickets\.now\(data\);[\s\S]{0,700}nextCutoff\(rows, data, now\)[\s\S]{0,200}setTimeout\(refreshTimed, [^;]*next - now/.test(html),
         "page schedules the redraw on the same server-anchored clock");
   check(/d\.recv_perf = performance\.now\(\)/.test(html), "response arrival is anchored with performance.now()");
   // REVIEW 5, FINDING 2: an unresolved index series is not suppressed; it says the cutoff is unknown
@@ -345,7 +345,7 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
   const card = (html.match(/cards\.push\(\["IV ÷ RV"[\s\S]*?\]\);/) || [""])[0];
   check(/marketRead\(s, data\)/.test(card) && card.indexOf("Not compared") < card.indexOf("favours buyers"), "IV/RV verdict gated on the shared market-read gate");
-  check(T.marketRead({ valid_until: NOW + H, market_open: true, atm_iv_verified: false, spot_source: "quote" }, data).ok === false,
+  check(T.marketRead({ valid_until: NOW + H, market_open: true, quotes_evidenced: true, atm_iv_verified: false, spot_source: "quote" }, data).ok === false,
         "the gate includes ATM IV verification");
 }
 
@@ -466,9 +466,9 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
 }
 // 32. REVIEW 10, FINDING 3: freshness and the session label follow each row's own retrieval time
 {
-  const d = { ...data, asof: NOW, clock: () => NOW + 12 * 60000, market_open: true };
+  const d = { ...data, asof: NOW, clock: () => NOW + 12 * 60000, market_open: true, quotes_evidenced: true };
   const early = row({ asof: NOW - 5 * 60000, market_open: false });   // fetched before the bell, 17 min ago
-  const late = row({ asof: NOW, market_open: true });
+  const late = row({ asof: NOW, market_open: true, quotes_evidenced: true });
   check(!T.ticketStatus(early, d).ok && /17 minutes ago/.test(T.ticketStatus(early, d).reason), "an earlier-fetched expiry expires first");
   check(T.ticketStatus(late, d).ok, "a later-fetched expiry is still fresh");
   check(T.nextCutoff([early, late], { ...d, clock: () => NOW }) === NOW + 10 * 60000, "redraw at the earliest row's freshness deadline");
@@ -490,7 +490,7 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
 }
 // 34. REVIEW 11, FINDING 3: market weather and the IV ÷ RV verdict expire with their quotes
 {
-  const s = { atm_iv: 0.25, rv20: 0.32, iv_rv: 0.78, atm_iv_verified: true, asof: NOW, market_open: true };
+  const s = { atm_iv: 0.25, rv20: 0.32, iv_rv: 0.78, atm_iv_verified: true, asof: NOW, market_open: true, quotes_evidenced: true };
   check(/umbrellas look cheap/.test(T.weather({ ...s, valid_until: NOW + 15 * 60000 }, true, data).text), "current read shown");
   const stale = T.weather({ ...s, valid_until: NOW + 15 * 60000 }, true, { ...data, clock: () => NOW + 16 * 60000 });
   check(stale.tone === "neutral" && /no longer current/.test(stale.text) && !/cheap/.test(stale.text), `stale read withdrawn: ${stale.text}`);
@@ -529,7 +529,7 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   const sat = { atm_iv: 0.2, rv20: 0.3, iv_rv: 0.67, atm_iv_verified: true, asof: NOW, valid_until: NOW + 15 * 60000, market_open: false };
   const w = T.weather(sat, true, data);
   check(w.tone === "neutral" && /market was closed/.test(w.text) && !/cheap/.test(w.text), `closed-session weather: ${w.text}`);
-  check(!T.marketRead(sat, data).ok && T.marketRead({ ...sat, market_open: true }, data).ok, "gate: closed vs open session");
+  check(!T.marketRead(sat, data).ok && T.marketRead({ ...sat, market_open: true, quotes_evidenced: true }, data).ok, "gate: closed vs open session");
   check(/didn't say whether the market was open/.test(T.weather({ ...sat, market_open: undefined }, true, data).text), "no session flag: no verdict");
   // the chart's caption uses the same gate (charts.js loaded with tickets.js in one sandbox)
   const charts = fs.readFileSync(path.join(root, "public", "charts.js"), "utf8");
@@ -551,7 +551,7 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   // delayed opening: a 9:31 a.m. snapshot (market_open false from the server) gives no verdict, and the reason says why
   const early = T.weather({ atm_iv: 0.2, rv20: 0.3, iv_rv: 0.67, atm_iv_verified: true, asof: NOW, valid_until: NOW + 15 * 60000, market_open: false }, true, data);
   check(/within 15 minutes of the open/.test(early.text) && !/cheap/.test(early.text), `delayed opening: ${early.text}`);
-  const ok = T.weather({ atm_iv: 0.2, rv20: 0.3, iv_rv: 0.67, atm_iv_verified: true, asof: NOW, valid_until: NOW + 15 * 60000, market_open: true }, true, data);
+  const ok = T.weather({ atm_iv: 0.2, rv20: 0.3, iv_rv: 0.67, atm_iv_verified: true, asof: NOW, valid_until: NOW + 15 * 60000, market_open: true, quotes_evidenced: true }, true, data);
   check(/umbrellas look cheap/.test(ok.text) && /delayed quotes, retrieved/.test(ok.text), "a current verdict is labelled as a delayed snapshot");
   // VIX with an unverified forward: no odds, no model decay, no spot-relative move
   const vix = row({ strike: 20, mid: 1.5, bid: 1.45, ask: 1.55, spot_used: 17, spot_source: "quote", forward_priced: true, exercise_style: "european", iv: 0.9, dte: 30 });
@@ -679,7 +679,7 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   check(T.nextCutoff([r], at) === NOW + 600 * H, "at the deadline, only later deadlines are scheduled (no stranded figures)");
 
   // (3) VIX: no IV/RV verdict (futures-priced options vs spot VIX realised volatility)
-  const vs = { atm_iv: 0.8, rv20: 1.2, iv_rv: 0.67, atm_iv_verified: true, asof: NOW, valid_until: NOW + 15 * 60000, market_open: true, forward_priced: true };
+  const vs = { atm_iv: 0.8, rv20: 1.2, iv_rv: 0.67, atm_iv_verified: true, asof: NOW, valid_until: NOW + 15 * 60000, market_open: true, quotes_evidenced: true, forward_priced: true };
   const rd = T.marketRead(vs, data);
   check(!rd.ok && /VIX futures/.test(rd.why) && /aren't comparable/.test(T.weather(vs, true, data).text), `VIX market read withheld: ${rd.why}`);
   check(T.marketRead({ ...vs, forward_priced: false }, data).ok, "other underlyings unaffected");
@@ -698,6 +698,45 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   check(/gains about \$\{usd\(t\.theta\)\} a day at an unchanged price/.test(src), "card shows a daily gain separately from an expiry-close gain");
   const am = T.ticket({ ...eu, exercise_style: "american", mid: 601, bid: 600.5, ask: 601.5 }, d6k);
   check(am && am.theta <= 0, "American options never show a daily gain");
+}
+
+// 42. REVIEW 18
+{
+  // (1) no verdict without a recent near-the-money trade (provider evidence the quotes are current)
+  const base = { atm_iv: 0.2, rv20: 0.3, iv_rv: 0.67, atm_iv_verified: true, asof: NOW, valid_until: NOW + 15 * 60000, market_open: true };
+  const noEv = T.weather({ ...base, quotes_evidenced: false, atm_last_trade: NOW - 3 * H }, true, data);
+  check(/no near-the-money trade/.test(noEv.text) && /the last one was/.test(noEv.text) && !/cheap/.test(noEv.text), `no evidence: ${noEv.text}`);
+  check(T.marketRead({ ...base }, data).ok === false, "evidence flag missing (older server): no verdict");
+  check(T.marketRead({ ...base, quotes_evidenced: true }, data).ok, "with evidence: verdict allowed");
+
+  // (2) VIX summary without a confirmed forward: no expected move, no probability curve
+  check(T.summaryForwardGap({ forward_priced: true, spot_source: "quote" }) && !T.summaryForwardGap({ forward_priced: true, spot_source: "parity" })
+        && !T.summaryForwardGap({ forward_priced: false, spot_source: "quote" }), "summaryForwardGap");
+  const charts = fs.readFileSync(path.join(root, "public", "charts.js"), "utf8");
+  check(/ScanTickets\.summaryForwardGap\(s\)\) \{\s*htmlEl\("p", "note", emHost, "No probability curve/.test(charts), "probability curve withheld");
+  const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
+  check(/if \(ScanTickets\.summaryForwardGap\(s\)\) cards\.push\(\["Expected move \(1 sigma\)", "n\/a"/.test(html), "expected-move card withheld");
+
+  // (3) the clock crosses the deadline between two reads: the deadline is kept, not dropped
+  const grab = name => (html.match(new RegExp(`function ${name}\\(\\) \\{[\\s\\S]*?\\n\\}`)) || [""])[0];
+  const src = ["scheduleDeadlines", "renderTickets", "refreshTimed"].map(grab).join("\n");
+  const D = NOW + 15 * 60000;
+  let clock = D - 1;
+  const timers = [], calls = { summary: 0 };
+  const el = () => ({ hidden: false, textContent: "" });
+  const els = {};
+  const ctx = {
+    ScanTickets: { now: () => (clock += 2, clock - 2), nextCutoff: (rs, d, at) => T.nextCutoff(rs, { ...d, clock: () => clock }, at), render: () => 1 },
+    $: id => (els[id] ||= el()), setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout: () => {},
+    renderSummary: () => { calls.summary++; }, showWorking: () => {}, pickRow: () => {},
+    data: { ...data, asof: NOW, summary: { valid_until: D } }, rows: [row({ asof: NOW })], selected: null, ticketLimit: 6,
+    cutoffTimer: null, pendingDeadline: D, Math,
+  };
+  vm.runInNewContext(src + "\nrenderTickets();", ctx);
+  check(ctx.pendingDeadline === D && timers.length === 1 && timers[0].ms <= 1001,
+        `deadline crossed mid-redraw is still armed (pending ${ctx.pendingDeadline - NOW}, timer ${timers[0] && timers[0].ms} ms)`);
+  timers[0].fn();
+  check(calls.summary === 1, "and its refresh runs");
 }
 
 if (fails.length) {

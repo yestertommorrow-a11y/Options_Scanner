@@ -327,6 +327,13 @@ def test_summary(chain: pd.DataFrame, spot: float):
     want = bool(atm_rows["iv_source"].isin(["mid", "pair"]).all() and (atm_rows["quote"] == "live").all()
                 and s.get("spot_source") == "parity")
     check(s.get("atm_iv_verified") is want, f"atm_iv_verified {s.get('atm_iv_verified')} != {want}")
+    # REVIEW 18: the latest near-the-money trade time comes from Yahoo's lastTradeDate
+    traded = chain.copy()
+    traded["lastTradeDate"] = pd.Timestamp("2026-12-01 15:00", tz="UTC")
+    near = (traded["dte"] == s["dte"]) & ((traded["strike"] / s["spot"] - 1).abs() <= 0.02)
+    traded.loc[near.idxmax(), "lastTradeDate"] = pd.Timestamp("2026-12-01 16:30", tz="UTC")
+    st = sc.summarize(traded, spot, closes)
+    check(st.get("atm_last_trade") == pd.Timestamp("2026-12-01 16:30", tz="UTC").timestamp(), f"atm_last_trade {st.get('atm_last_trade')}")
     # Yahoo-fallback IV at the ATM strike must not count as verified (no cheap/expensive weather)
     bad = chain.copy()
     pick = s["dte"]

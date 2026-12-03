@@ -62,6 +62,7 @@ def _get_chain(ticker: str, min_dte: int, max_dte: int):
     return data, False, now
 
 
+QUOTE_EVIDENCE_S = 30 * 60  # a near-the-money trade at most this long before retrieval
 QUOTE_MAX_AGE_MS = 15 * 60 * 1000  # tickets stop showing entry figures this long after the fetch
 
 
@@ -145,6 +146,18 @@ def _summary_window(ticker: str, summary: dict, fetched_at: float) -> dict:
     # (evening, weekend, holiday) is the last session's market, not today's.
     # False until 15 minutes after the open: Yahoo's delayed quotes may still be the prior session's.
     s["market_open"] = session_quotes_at(pd.Timestamp(got, unit="s", tz="UTC"))
+    # Evidence the quotes are current: a near-the-money trade in the SAME session as the retrieval,
+    # at most 30 minutes before it (15 of them Yahoo's delay). Without it (no recent trades, or
+    # a degraded response carrying an old snapshot) the market read is withheld.
+    last = s.pop("atm_last_trade", None)
+    if isinstance(last, (int, float)) and math.isfinite(last):
+        s["atm_last_trade"] = int(last * 1000)
+        t_got = pd.Timestamp(got, unit="s", tz="UTC").tz_convert("America/New_York")
+        t_last = pd.Timestamp(last, unit="s", tz="UTC").tz_convert("America/New_York")
+        s["quotes_evidenced"] = bool(t_last.normalize() == t_got.normalize() and 0 <= got - last <= QUOTE_EVIDENCE_S
+                                     and t_last.hour * 60 + t_last.minute >= 9 * 60 + 30)
+    else:
+        s["quotes_evidenced"] = False
     return s
 
 

@@ -342,9 +342,12 @@
     if (s.atm_iv == null || !d.chain.length) return;
     const grid = htmlEl("div", "charts", root);
 
-    // 1. Expected move as a probability curve
+    // 1. Expected move as a probability curve (not for VIX without a confirmed futures level: the
+    // curve would be centred on spot VIX, not on the future the options price off)
     const emHost = htmlEl("div", "", grid);
-    safe(emHost, "Where the price could be at expiry", () => {
+    if (window.ScanTickets && ScanTickets.summaryForwardGap(s)) {
+      htmlEl("p", "note", emHost, "No probability curve: VIX options price off the VIX future for this expiry, and these quotes didn't confirm its level, so a curve centred on spot VIX would misstate the odds.");
+    } else safe(emHost, "Where the price could be at expiry", () => {
       const T = Math.max(s.dte, 0.5) / 365, D = dist(S, T, r, q, s.atm_iv), em = s.exp_move;
       const xs = range(S * Math.exp(-3.2 * D.v), S * Math.exp(3.2 * D.v), 161);
       const pts = xs.map(x => [x, D.pdf(x)]);

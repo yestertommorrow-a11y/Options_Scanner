@@ -42,8 +42,8 @@
   // (row.trade_end, from the API). null when either is missing: no precise timing is claimed then.
   // Earliest moment ahead at which a ticket changes (a contract's cutoff or the quotes' freshness
   // deadline), as epoch ms, so the page can re-render then.
-  function nextCutoff(rows, d) {
-    const now = nowMs(d);
+  function nextCutoff(rows, d, at) {
+    const now = fin(at) ? at : nowMs(d);   // callers pass one clock sample to decide and schedule with
     let best = null;
     for (const r of rows) {                                    // each row's freshness deadline
       const at = snapAt(r, d);
@@ -423,10 +423,16 @@
     if (s.market_open === false)
       return { ok: false, why: `the quotes were retrieved ${fin(s.asof) ? etTime(s.asof) : ""} while the market was closed or within 15 minutes of the open (Yahoo's quotes are delayed), so they may be the last session's prices, not today's market` };
     if (s.market_open !== true) return { ok: false, why: "the server didn't say whether the market was open when these quotes were retrieved" };
+    if (s.quotes_evidenced !== true)
+      return { ok: false, why: `Yahoo gives no quote time, and no near-the-money trade in the 30 minutes before the ${fin(s.asof) ? etTime(s.asof) : ""} retrieval confirms these quotes are current` +
+        (fin(s.atm_last_trade) ? ` (the last one was ${etTime(s.atm_last_trade)})` : "") };
     return { ok: true, why: "" };
   }
   // The single gate for every cheap/expensive verdict (weather banner, IV ÷ RV card, IV vs RV chart):
   // current quotes from an open session AND a verified ATM IV.
+  // Spot-based summary figures (expected move, probability curve) need the underlying the options
+  // price off; for VIX that is the expiry's future, confirmed only when parity priced the expiry.
+  const summaryForwardGap = s => s && s.forward_priced === true && s.spot_source !== "parity";
   function marketRead(s, d) {
     const cur = summaryCurrent(s, d);
     if (!cur.ok) return cur;
@@ -558,5 +564,5 @@
     }
   }
 
-  window.ScanTickets = { render, nextCutoff, now: nowMs, summaryCurrent, marketRead, ivrvClass, weather, presetText, sameSettings, appliedText, stepAnalogy, PRESETS, APPLIES, ticket, ticketStatus, chips, analogies };
+  window.ScanTickets = { render, nextCutoff, summaryForwardGap, now: nowMs, summaryCurrent, marketRead, ivrvClass, weather, presetText, sameSettings, appliedText, stepAnalogy, PRESETS, APPLIES, ticket, ticketStatus, chips, analogies };
 })();

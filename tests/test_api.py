@@ -198,6 +198,10 @@ def run():
         check(w["asof"] == int(t0 * 1000) and w["valid_until"] == ny("2026-12-04 16:00"), f"summary window ends at the cutoff: {w}")
         w2 = main._summary_window("AAPL", {"expiry": "2026-12-11", "fetched_at": t0}, t0 + 60)
         check(w2["valid_until"] == int(t0 * 1000) + 15 * 60000, "otherwise 15 minutes after retrieval")
+        # REVIEW 18: a near-the-money trade in the same session, at most 30 min before retrieval
+        ev = lambda last: main._summary_window("AAPL", {"fetched_at": t0, "atm_last_trade": last}, t0)["quotes_evidenced"]
+        check(ev(t0 - 10 * 60) is True and ev(t0 - 45 * 60) is False and ev(t0 - 24 * 3600) is False and ev(t0 + 60) is False
+              and main._summary_window("AAPL", {"fetched_at": t0}, t0)["quotes_evidenced"] is False, "quote-age evidence window")
         check(main._summary_window("^VIX", {"fetched_at": t0}, t0)["forward_priced"] is True
               and main._summary_window("AAPL", {"fetched_at": t0}, t0)["forward_priced"] is False, "VIX summary flagged forward-priced")
         # REVIEW 14: delayed quotes are the current session's only from open + 15 min to close + 15 min

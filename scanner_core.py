@@ -749,6 +749,14 @@ def summarize(chain: pd.DataFrame, spot: float, closes: pd.Series | None = None)
         # IV solved against Yahoo's possibly stale stock price is not verified either
         and out.get("spot_source") == "parity")
     out["exp_move"] = spot * atm_iv * math.sqrt(max(pick, 0.5) / 365.0)
+    # Provider evidence of quote age: Yahoo sends no quote time, but it does send each contract's
+    # last trade time. The latest trade within 2% of the price is the freshest proof these
+    # near-the-money quotes belong to a live market.
+    if "lastTradeDate" in e:
+        near = e[(e["strike"] / spot - 1).abs() <= 0.02]
+        lt = pd.to_datetime(near["lastTradeDate"], utc=True, errors="coerce").dropna()
+        if len(lt):
+            out["atm_last_trade"] = float(lt.max().timestamp())
 
     puts, calls = e[e["type"] == "put"], e[e["type"] == "call"]
     if not puts.empty and not calls.empty:

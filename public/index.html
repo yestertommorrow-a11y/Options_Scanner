@@ -299,8 +299,8 @@
     that strike: it means "rich or cheap versus the options around it", not risk-free profit.</p>
 </main>
 <!-- Version tags: a new page must never run with cached older scripts (their safety gates differ). -->
-<script src="charts.js?v=17"></script>
-<script src="tickets.js?v=17"></script>
+<script src="charts.js?v=18"></script>
+<script src="tickets.js?v=18"></script>
 <script>
 // ---------- static text ----------
 const MODES = [
@@ -510,19 +510,24 @@ let cutoffTimer = null;
 // already passed, the full refresh runs first (cards, market read, charts, worked example), so a
 // redraw between a deadline and its callback can never cancel the callback and leave stale verdicts.
 let pendingDeadline = null;
+// Returns true when it ran the full refresh instead (the caller then has nothing left to draw).
+// ONE clock sample decides both whether the pending deadline has passed and which deadline comes
+// next, and the armed timer is only replaced once its successor is known: a deadline crossed
+// between two clock reads can no longer be dropped.
 function scheduleDeadlines() {
-  clearTimeout(cutoffTimer);
-  if (!data) { pendingDeadline = null; return; }
-  if (pendingDeadline != null && ScanTickets.now(data) >= pendingDeadline) { refreshTimed(); return; }
+  if (!data) { clearTimeout(cutoffTimer); pendingDeadline = null; return false; }
+  const now = ScanTickets.now(data);
+  if (pendingDeadline != null && now >= pendingDeadline) { refreshTimed(); return true; }
   // A listed contract's cutoff, its quotes' freshness deadline, or the market read's own deadline,
   // measured on the same server-anchored, monotonic clock the eligibility checks use.
-  pendingDeadline = ScanTickets.nextCutoff(rows, data);
-  if (pendingDeadline != null)
-    cutoffTimer = setTimeout(refreshTimed, Math.min(Math.max(pendingDeadline - ScanTickets.now(data), 0) + 1000, 2 ** 31 - 1));
+  const next = ScanTickets.nextCutoff(rows, data, now);
+  clearTimeout(cutoffTimer);
+  pendingDeadline = next;
+  if (next != null) cutoffTimer = setTimeout(refreshTimed, Math.min(Math.max(next - now, 0) + 1000, 2 ** 31 - 1));
+  return false;
 }
 function renderTickets() {
-  if (pendingDeadline != null && data && ScanTickets.now(data) >= pendingDeadline) { refreshTimed(); return; }
-  scheduleDeadlines();
+  if (scheduleDeadlines()) return;
   if (!data || !rows.length) { $("ticketBox").hidden = true; return; }
   const shown = ScanTickets.render($("tickets"), data, rows, { limit: ticketLimit, selected, onPick: pickRow });
   $("ticketBox").hidden = shown === 0;
@@ -658,7 +663,9 @@ function renderSummary(t, s) {
     cards.push([`ATM IV (${d}-day expiry)`, pct(s.atm_iv),
       `The implied volatility of the strike closest to the price, on the first expiry at least 7 days away. The market is pricing roughly a ±${pct(s.atm_iv, 0)} move over a full year.`,
       `strike nearest $${f(S)} = $${f(s.atm_strike)}\nIV at that strike = ${pct(s.atm_iv, 2)}`]);
-    cards.push(["Expected move (1 sigma)", `±$${f(s.exp_move)}`,
+    if (ScanTickets.summaryForwardGap(s)) cards.push(["Expected move (1 sigma)", "n/a",
+      "Not given: VIX options price off the VIX future for this expiry, and these quotes didn't confirm its level, so a range around spot VIX would misstate it.", ""]);
+    else cards.push(["Expected move (1 sigma)", `±$${f(s.exp_move)}`,
       `About a 2-in-3 chance the price ends between $${f(S - s.exp_move)} and $${f(S + s.exp_move)} by that expiry (if the model's assumptions hold).`,
       `Spot × IV × √(days ÷ 365)` + (d < 0.5 ? "  (days floored at 0.5 for an option expiring today)" : "") +
       `\n= ${f(S)} × ${f(s.atm_iv, 4)} × √(${Math.max(d, 0.5)} ÷ 365)\n= ${f(S)} × ${f(s.atm_iv, 4)} × ${f(Math.sqrt(T), 4)}\n= ±${f(s.exp_move)}`]);
