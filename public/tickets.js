@@ -144,8 +144,8 @@
     if (!fin(row.trade_end) && !(row.trade_end_known === false && fin(row.trade_end_earliest)))
       return { ok: false, reason: "The server didn't say when this contract stops trading, so it isn't shown as tradable." };
     if (row.session_evidenced !== true)
-      return { ok: false, reason: `Unverified quote: Yahoo gives no quote time, and no trade in this expiry in the 30 minutes before retrieval confirms it is from the current session` +
-        (fin(row.series_last_trade) ? ` (last trade ${etTime(row.series_last_trade)})` : "") + ", so it isn't shown as a cost to enter." };
+      return { ok: false, reason: `Unverified quote: Yahoo gives no quote time, and this contract hasn't traded in the 30 minutes before retrieval, so nothing confirms its bid and ask are from the current session` +
+        (fin(row.last_trade_at) ? ` (its last trade: ${etTime(row.last_trade_at)})` : " (no trade on record)") + ". It isn't shown as a cost to enter." };
     if (nowMs(d) >= at + FRESH_MS(d))          // same predicate as the scheduler: reached at >=
       return { ok: false, reason: `These quotes were fetched ${Math.round((nowMs(d) - at) / 60000)} minutes ago, so they are too old to show as a cost to enter. Press Fetch & Scan for current prices.` };
     if (fin(row.trade_end_earliest) && nowMs(d) >= row.trade_end_earliest)
@@ -267,7 +267,9 @@
       thetaPct: dayChange == null ? null : dayChange / (mid * 100),    // share of the quoted premium
       // VIX without a confirmed forward: time value needs the future's level, so it isn't given
       tv: fwdUnverified ? null : tv * 100, tvShare: fwdUnverified ? null : Math.min(1, tv / mid), fwdUnverified,
-      halfLost: fwdUnverified ? null : tvNow > 1e-6 ? Math.max(0, Math.min(1, (vNow - Math.max(vHalf, exVal(Tm / 2))) / tvNow)) : null,
+      // same horizon gate as daily melt and odds: no half-life claim without a reliable horizon
+      halfLost: fwdUnverified || horizonUnknown || sameDayUnknown || pastRef || (row.trade_end_known === false && row.dte <= 1) ? null
+        : tvNow > 1e-6 ? Math.max(0, Math.min(1, (vNow - Math.max(vHalf, exVal(Tm / 2))) / tvNow)) : null,
       toll: live && fin(row.ask) && fin(row.bid) ? (row.ask - row.bid) * 100 : null,
       tollPct: live && fin(row.spread_pct) ? row.spread_pct / 100 : null,
     };
@@ -362,7 +364,9 @@
       if (row.contractSymbol) el("div", "t-series", left, `${row.contractSymbol} · ` + ({
         AM: "AM-settled (next morning's opening print)", PM: "PM-settled (expiry-day close)", physical: "settles in shares" }[row.settlement] || "settlement unknown") +
         (row.exercise_style ? ` · ${row.exercise_style === "european" ? "European" : "American"}` : ""));
-      if (t) el("div", "t-bet", left, t.isCall ? `Bet: ${d.ticker} above ${usd(t.be, 2)} at expiry` : `Bet: ${d.ticker} below ${usd(t.be, 2)} at expiry`);
+      if (t) el("div", "t-bet", left, row.forward_priced === true
+        ? `Bet: the VIX settlement value (VRO, a special opening quotation on expiry morning) ${t.isCall ? "above" : "below"} ${usd(t.be, 2)}, not spot VIX`
+        : t.isCall ? `Bet: ${d.ticker} above ${usd(t.be, 2)} at expiry` : `Bet: ${d.ticker} below ${usd(t.be, 2)} at expiry`);
       const chipRow = el("div", "t-chips", head);
       for (const c of chips(row)) {
         const ch = el("span", `chip chip-${c.tone}`, chipRow);
@@ -381,7 +385,9 @@
       const metric = (k, v, tone) => { const m = el("div", "t-m", grid); el("div", "t-k", m, k); el("div", "t-v" + (tone ? " " + tone : ""), m, v); };
       metric(openAt(row, d) === false ? "Cost at last session's quote" : "Cost to enter (indicative)", usd(t.cost));
       metric("Most you can lose", usd(t.maxLoss), "neg");
-      metric("Move to break even", t.move == null ? "n/a" : sgnPc(t.move));
+      if (row.forward_priced === true)
+        metric(fin(row.forward_level) ? `Move from the implied forward (${usd(row.forward_level, 2)})` : "Move to break even", t.move == null ? "n/a" : sgnPc(t.move));
+      else metric("Move to break even", t.move == null ? "n/a" : sgnPc(t.move));
       metric("Model chance of profit", t.pProfit == null ? "n/a" : pc(t.pProfit));
       if (t.pProfit == null) el("p", "t-snap", card, `No model odds: ${t.oddsWhy}.`);
 

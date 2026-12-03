@@ -36,7 +36,7 @@ _cache: dict = {}
 
 COLUMNS = ["type", "expiry", "dte", "strike", "bid", "ask", "last", "mid", "volume", "oi",
            "vol_oi", "iv", "iv_yahoo", "iv_source", "quote", "otm", "spot_used", "spot_source", "moneyness", "ref_method", "ref_supported", "edge_note", "delta", "gamma", "theta", "vega", "ref_iv", "theo", "edge_pct",
-           "spread_pct", "bucket", "signal", "contractSymbol", "fetched_at"]
+           "spread_pct", "bucket", "signal", "contractSymbol", "fetched_at", "lastTradeDate"]
 
 
 def _clean(v):
@@ -241,9 +241,14 @@ def scan(
         # Evidence these quotes are from the current session: a trade in the same expiry and
         # series shortly before retrieval (Yahoo sends no quote time). Without it a ticket shows
         # the figures as unverified, never as a cost to enter.
+        # Activity in the series is reported separately; quote freshness needs THIS contract's own
+        # last trade (one strike trading says nothing about another strike's bid and ask).
         last = last_by_series.get((rec["expiry"], rec.get("series") or ""))
         rec["series_last_trade"] = int(last * 1000) if last is not None else None
-        rec["session_evidenced"] = _evidenced(got, last)
+        own = pd.to_datetime(rec.pop("lastTradeDate", None), utc=True, errors="coerce")
+        own = float(own.timestamp()) if own is not None and not pd.isna(own) else None
+        rec["last_trade_at"] = int(own * 1000) if own is not None else None
+        rec["session_evidenced"] = _evidenced(got, own)
         # VIX: the undiscounted forward implied by parity (spot_used is discounted by e^(-rT))
         if rec.get("forward_priced") and rec.get("spot_source") == "parity" and isinstance(rec.get("spot_used"), (int, float)):
             T = max(rec["dte"], 0.5) / 365.0

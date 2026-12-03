@@ -742,9 +742,9 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
 // 43. REVIEW 19
 {
   // (1) tickets need current-session trade evidence for their expiry and series
-  const old = row({ session_evidenced: false, series_last_trade: NOW - 20 * H });
+  const old = row({ session_evidenced: false, last_trade_at: NOW - 20 * H, series_last_trade: NOW - 0.1 * H });
   const st = T.ticketStatus(old, data);
-  check(!st.ok && /Unverified quote/.test(st.reason) && /last trade/.test(st.reason) && T.ticket(old, data) === null,
+  check(!st.ok && /Unverified quote/.test(st.reason) && /its last trade/.test(st.reason) && T.ticket(old, data) === null,
         `old snapshot fetched fresh: ${st.reason}`);
   check(/Unverified quote/.test(T.ticketStatus(row({ session_evidenced: undefined }), data).reason), "no evidence flag (older server): unverified");
   check(T.ticketStatus(row({}), data).ok, "evidenced quote: ticket shown");
@@ -778,6 +778,23 @@ const row = (o) => Object.assign({ type: "call", strike: 105, mid: 2, iv: 0.25, 
   const tv = T.ticket(v, { ...data, summary: { spot: disc } });
   check(tv && near(tv.move, 20.25 / 20 - 1, 1e-9), `VIX move from the forward: ${tv && tv.move}`);
   check(T.ticket({ ...v, forward_level: undefined }, { ...data, summary: { spot: disc } }).move === null, "no forward level sent: no move");
+}
+
+// 44. REVIEW 20
+{
+  // (2) one day left, AM-settled index series (settlement time unknown): no half-life claim either
+  const am = row({ dte: 1, strike: 110, mid: 0.3, bid: 0.25, ask: 0.35, delta: 0.08, bucket: "Lotto", exercise_style: "european",
+    trade_end: null, trade_end_known: false, trade_end_earliest: NOW + 5 * H });
+  const t = T.ticket(am, data);
+  check(t && t.theta === null && t.pProfit === null && t.halfLost === null, `no melt, odds or half-life: ${JSON.stringify(t && { th: t.theta, p: t.pProfit, h: t.halfLost })}`);
+  check(!/melts in the first half|model gives/.test(T.analogies(am, t, data).join(" ")), "Lotto analogy makes no timing or odds claim");
+  const later = T.ticket(row({ ...am, dte: 10, trade_end_earliest: NOW + 200 * H }), data);
+  check(later && later.halfLost != null, "further out: half-life shown");
+
+  // (3) VIX tickets name VRO and the forward the move is measured from
+  const src = fs.readFileSync(path.join(root, "public", "tickets.js"), "utf8");
+  check(/VRO, a special opening quotation on expiry morning/.test(src) && /not spot VIX/.test(src), "VIX bet names VRO, not spot VIX");
+  check(/Move from the implied forward \(\$\{usd\(row\.forward_level, 2\)\}\)/.test(src), "move labelled with the implied forward level");
 }
 
 if (fails.length) {

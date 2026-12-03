@@ -70,6 +70,12 @@ def fixture(ticker, min_dte, max_dte):
                 for k in ks for kind in ("call", "put")]
     elif ticker == "FLAT":
         rows = [fair_row(k, kind) for k in range(94, 108, 2) for kind in ("call", "put")]
+    elif ticker == "TRADED":  # REVIEW 20: one strike traded recently, another carries an old quote
+        got = pd.Timestamp("2026-12-02 10:00", tz="America/New_York").timestamp()
+        rows = [dict(raw_row(dte=7), fetched_at=got,
+                     lastTradeDate=pd.Timestamp("2026-12-02 09:55", tz="America/New_York").tz_convert("UTC")),
+                dict(raw_row(k=104, dte=7), fetched_at=got,
+                     lastTradeDate=pd.Timestamp("2026-12-01 15:40", tz="America/New_York").tz_convert("UTC"))]
     elif ticker == "BELL":  # REVIEW 10: a scan that crosses the opening bell (expiries fetched one by one)
         rows = [dict(raw_row(dte=7), fetched_at=pd.Timestamp("2026-12-02 09:29:50", tz="America/New_York").timestamp()),
                 dict(raw_row(k=104, dte=30), fetched_at=pd.Timestamp("2026-12-02 09:45:20", tz="America/New_York").timestamp())]
@@ -174,6 +180,12 @@ def run():
         check(st == 200 and pre and post and pre["market_open"] is False and post["market_open"] is True
               and post["asof"] - pre["asof"] == 930000 and b["asof"] == pre["asof"],
               f"per-expiry retrieval time and session label: {[(r['dte'], r.get('asof'), r.get('market_open')) for r in b.get('rows', [])]}")
+        # REVIEW 20: quote freshness comes from each contract's OWN last trade
+        st, b = get(ticker="TRADED", mode="Delta Bucket", min_price=0)
+        by = {r["strike"]: r for r in b.get("rows", [])}
+        check(st == 200 and by.get(100, {}).get("session_evidenced") is True and by.get(104, {}).get("session_evidenced") is False
+              and by[104]["series_last_trade"] == by[100]["last_trade_at"],
+              f"per-contract evidence: {[(k, r.get('session_evidenced'), r.get('last_trade_at')) for k, r in by.items()]}")
         # REVIEW 10, FINDING 1: chart rows come from one settlement series per expiry
         idx = sc.prepare_by_series(pd.DataFrame(
             [dict(fair_row(k, kind, dte=7), contractSymbol=f"{root}{(TODAY + pd.Timedelta(days=7)).strftime('%y%m%d')}{kind[0].upper()}{k * 1000:08d}")
